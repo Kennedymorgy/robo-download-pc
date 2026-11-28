@@ -25,6 +25,7 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
     "zeilink.net",
+    "realintelligence360.com",
     "cloudflare.com",
     "challenges.cloudflare.com",
     "doubleclick.net",
@@ -163,7 +164,7 @@ def url_parece_anuncio_ou_invalida(url):
     if not url or not url.startswith(("http://", "https://", "magnet:")):
         return True
     u = url.lower().strip()
-    if "utm_source=challenge" in u or "utm_campaign=" in u:
+    if "utm_source=challenge" in u or "utm_campaign=" in u or "click_id=" in u or "/click?key=" in u:
         return True
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
         return True
@@ -212,7 +213,23 @@ def aguardar_desafio_cloudflare(page, max_segundos=12):
         page.wait_for_timeout(1000)
 
 
+def tentar_ler_clipboard(aba):
+    try:
+        txt = (aba.evaluate("async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }") or "").strip()
+        if txt and not url_parece_anuncio_ou_invalida(txt):
+            return txt
+    except Exception:
+        pass
+    return ""
+
+
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
+    """
+    Dentro da página do ZeiLink:
+    - Coleta tamanho e versão caso estejam visíveis ali
+    - Percorre cada servidor/opção (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
+    - Testa botão de copiar e/ou cliques em Descarregar (voltando e clicando se abrir anúncio)
+    """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": ""}
     urls_rede_zeilink = []
@@ -226,10 +243,26 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         except Exception:
             pass
 
+    def ao_responder_zeilink(resp):
+        try:
+            u = (resp.url or "").strip()
+            if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
+                urls_rede_zeilink.append(u)
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "json" in ct or "text" in ct:
+                corpo = resp.text() or ""
+                for achado in re.findall(r"https?://[^\s\"'<>\\]+", corpo):
+                    limpo = achado.rstrip("\\").strip()
+                    if not url_parece_anuncio_ou_invalida(limpo):
+                        urls_rede_zeilink.append(limpo)
+        except Exception:
+            pass
+
     try:
         aba = context.new_page()
         aba.set_default_timeout(25000)
         aba.on("request", ao_requisitar_zeilink)
+        aba.on("response", ao_responder_zeilink)
 
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
         aguardar_desafio_cloudflare(aba, max_segundos=12)
@@ -294,35 +327,68 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     pass
 
             url_servidor = ""
-            links_candidatos = aba.evaluate(
-                """() => {
-                    const urls = [];
-                    document.querySelectorAll('a[href], button[data-href], [data-url], [data-link]').forEach(el => {
-                        const h = (el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-url') || el.getAttribute('data-link') || '').trim();
-                        if (h.startsWith('http')) urls.push(h);
-                    });
-                    return urls;
-                }"""
-            ) or []
 
-            for h in links_candidatos:
-                if not url_parece_anuncio_ou_invalida(h):
-                    url_servidor = h
-                    break
+            # 1) Tenta botão de copiar ao lado do arquivo/botão Descarregar
+            try:
+                btn_copiar = aba.locator(
+                    "button[title*='copy' i], button[aria-label*='copy' i], button:has-text('Copy'), button:has-text('Copiar')"
+                ).first
+                if btn_copiar.count() == 0:
+                    # Botão pequeno logo antes do botão Descarregar
+                    dl_ref = aba.locator("a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')").last
+                    if dl_ref.count() > 0:
+                        btn_copiar = dl_ref.locator("xpath=preceding-sibling::button[1]").first
+                if btn_copiar.count() > 0:
+                    btn_copiar.click(timeout=2500)
+                    aba.wait_for_timeout(400)
+                    fechar_abas_anuncio(context, paginas_seguras | {aba})
+                    clip_url = tentar_ler_clipboard(aba)
+                    if clip_url:
+                        url_servidor = clip_url
+            except Exception:
+                pass
 
+            # 2) Verifica links diretos ou atributos data-* no DOM
             if not url_servidor:
-                antes_p = list(context.pages)
-                url_antes = aba.url
-                try:
-                    dl_btn = aba.locator(
-                        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
-                    ).last
-                    if dl_btn.count() > 0:
+                links_candidatos = aba.evaluate(
+                    """() => {
+                        const urls = [];
+                        document.querySelectorAll('a[href], button[data-href], [data-url], [data-link], [data-clipboard-text]').forEach(el => {
+                            const h = (
+                                el.getAttribute('href') ||
+                                el.getAttribute('data-href') ||
+                                el.getAttribute('data-url') ||
+                                el.getAttribute('data-link') ||
+                                el.getAttribute('data-clipboard-text') ||
+                                ''
+                            ).trim();
+                            if (h.startsWith('http')) urls.push(h);
+                        });
+                        return urls;
+                    }"""
+                ) or []
+
+                for h in links_candidatos:
+                    if not url_parece_anuncio_ou_invalida(h):
+                        url_servidor = h
+                        break
+
+            # 3) Clica em Descarregar / Download (até 2 tentativas caso o 1º clique abra anúncio)
+            if not url_servidor:
+                for tentativa in range(2):
+                    antes_p = list(context.pages)
+                    url_antes = aba.url
+                    try:
+                        dl_btn = aba.locator(
+                            "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
+                        ).last
+                        if dl_btn.count() == 0:
+                            break
                         dl_btn.scroll_into_view_if_needed(timeout=3000)
                         dl_btn.click(timeout=4000)
-                        prazo = time.time() + 9.0
+                        prazo = time.time() + 7.0
                         while time.time() < prazo:
-                            aba.wait_for_timeout(700)
+                            aba.wait_for_timeout(600)
                             for p_extra in list(context.pages):
                                 if p_extra not in antes_p and p_extra != aba:
                                     u_aba = (p_extra.url or "").strip()
@@ -345,14 +411,17 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                                     break
                             if url_servidor:
                                 break
-                except Exception:
-                    pass
-
-                if aba.url != zeilink_url:
-                    try:
-                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                        aba.wait_for_timeout(2000)
                     except Exception:
+                        pass
+
+                    if aba.url != zeilink_url:
+                        try:
+                            aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
+                            aba.wait_for_timeout(1500)
+                        except Exception:
+                            break
+
+                    if url_servidor:
                         break
 
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
@@ -392,8 +461,6 @@ def extrair_dados_rexagames(url_alvo):
         "links": {},
     }
 
-    urls_rede_gerais = []
-
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
@@ -413,6 +480,7 @@ def extrair_dados_rexagames(url_alvo):
             ),
             viewport={"width": 1366, "height": 768},
             locale="en-US",
+            permissions=["clipboard-read", "clipboard-write"],
         )
 
         page = context.new_page()
@@ -423,16 +491,6 @@ def extrair_dados_rexagames(url_alvo):
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
 
-        def ao_requisitar(req):
-            try:
-                u = (req.url or "").strip()
-                if u.startswith("http") and ("zeilink" in u.lower() or not url_parece_anuncio_ou_invalida(u)):
-                    if u not in urls_rede_gerais:
-                        urls_rede_gerais.append(u)
-            except Exception:
-                pass
-
-        page.on("request", ao_requisitar)
         paginas_seguras = {page}
 
         try:
@@ -471,10 +529,6 @@ def extrair_dados_rexagames(url_alvo):
             except Exception:
                 texto_corpo = ""
 
-            resumo_texto = re.sub(r"\s+", " ", texto_corpo)[:220]
-            print(f"📄 Título na página: {titulo_completo!r}")
-            print(f"📝 Trecho do texto: {resumo_texto!r}")
-
             resultado["nome"] = limpar_nome_jogo(titulo_completo, id_jogo)
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
@@ -510,16 +564,17 @@ def extrair_dados_rexagames(url_alvo):
             if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
+            # 1º clique: botão "Download" na página do jogo
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
-            print(f"🔘 Botões Download encontrados na página: {btn_dl_jogo.count()}")
             if btn_dl_jogo.count() > 0:
                 btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
                 btn_dl_jogo.click(timeout=5000)
                 page.wait_for_timeout(2500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
+            # 2º clique: dentro do modal para abrir ZeiLink
             zeilink_url = ""
             antes_paginas = list(context.pages)
 
@@ -572,12 +627,6 @@ def extrair_dados_rexagames(url_alvo):
                         if zeilink_url:
                             break
 
-            if not zeilink_url:
-                for u_net in urls_rede_gerais:
-                    if "zeilink.net" in u_net.lower():
-                        zeilink_url = u_net
-                        break
-
             fechar_abas_anuncio(context, paginas_seguras)
 
             if zeilink_url:
@@ -590,29 +639,6 @@ def extrair_dados_rexagames(url_alvo):
                     resultado["versao"] = meta_z["versao"]
             else:
                 print("⚠️ ZeiLink não apareceu após os cliques no modal.")
-                if urls_rede_gerais:
-                    print(f"🌐 URLs observadas na rede: {urls_rede_gerais[:8]}")
-
-            if not resultado["links"]:
-                links_dom = page.evaluate(
-                    """() => {
-                        const out = [];
-                        document.querySelectorAll('a[href]').forEach(a => {
-                            const h = (a.getAttribute('href') || '').trim();
-                            const t = (a.innerText || a.textContent || '').trim();
-                            if (h.startsWith('http')) out.push({href: h, texto: t});
-                        });
-                        return out;
-                    }"""
-                ) or []
-                for item in links_dom:
-                    h = item.get("href") or ""
-                    if not url_parece_anuncio_ou_invalida(h):
-                        chave = normalizar_chave_servidor(item.get("texto") or "", h)
-                        if chave not in resultado["links"]:
-                            resultado["links"][chave] = h
-                        if len(resultado["links"]) >= 5:
-                            break
 
         except Exception as e:
             print(f"❌ Erro ao extrair '{url_alvo}': {e}")
