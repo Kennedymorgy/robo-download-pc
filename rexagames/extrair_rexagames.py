@@ -24,6 +24,8 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
+    "cloudflare.com",
+    "challenges.cloudflare.com",
     "doubleclick.net",
     "googlesyndication",
     "google-analytics",
@@ -67,7 +69,7 @@ def limpar_nome_jogo(titulo_raw, id_jogo):
     t = re.sub(r"\s*[\|\-–—]\s*RexaGames.*$", "", t, flags=re.IGNORECASE).strip()
     t = re.sub(r"\s*Free\s*Download.*$", "", t, flags=re.IGNORECASE).strip()
     t = re.sub(r"\s+", " ", t).strip()
-    if t and t.lower() not in ("rexagames", "home"):
+    if t and t.lower() not in ("rexagames", "home", "just a moment...", "attention required!"):
         return t
     return id_jogo.replace("-", " ").title()
 
@@ -76,13 +78,24 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
     if not texto_corpo:
         return ""
     for rot in rotulos:
+        # Formato em linhas separadas (ex.: "SIZE\n54.87 GB" ou "SIZE : 54.87 GB")
         m = re.search(
-            rf"(?:^|\n|\s){re.escape(rot)}\s*[:\-]?\s*([^\n\r]+)",
+            rf"(?:^|\n)\s*{re.escape(rot)}\s*[:\-–—]?\s*\n?\s*([^\n\r]+)",
             texto_corpo,
             flags=re.IGNORECASE,
         )
         if m:
             val = re.sub(r"\s+", " ", m.group(1)).strip()
+            if val and val.upper() not in ("SIZE", "VERSION", "SOURCE", "BUILD", "PLATFORM"):
+                return val
+
+        m2 = re.search(
+            rf"\b{re.escape(rot)}\b\s*[:\-–—]?\s*([^\n\r]+)",
+            texto_corpo,
+            flags=re.IGNORECASE,
+        )
+        if m2:
+            val = re.sub(r"\s+", " ", m2.group(1)).strip()
             if val:
                 return val
     return ""
@@ -91,32 +104,41 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
 def extrair_versao(titulo_completo, texto_corpo):
     val_rot = extrair_campo_rotulado(texto_corpo, ["VERSION", "Version"])
     if val_rot:
-        m = re.search(r"v?\d+(?:\.\d+){1,4}", val_rot, flags=re.IGNORECASE)
+        m = re.search(r"v?\d+(?:\.\d+){0,4}", val_rot, flags=re.IGNORECASE)
         if m:
-            v = m.group(0)
+            v = m.group(0).strip()
             return v if v.lower().startswith("v") else "v" + v
         return val_rot
 
     for fonte in (titulo_completo or "", texto_corpo or ""):
-        m = re.search(r"\bv\d+(?:\.\d+){1,4}\b", fonte, flags=re.IGNORECASE)
+        m = re.search(r"\bv\d+(?:\.\d+){0,4}\b", fonte, flags=re.IGNORECASE)
         if m:
             return m.group(0)
     return ""
 
 
 def extrair_tamanho(texto_corpo):
-    val_rot = extrair_campo_rotulado(texto_corpo, ["SIZE", "Game Size", "Tamanho"])
+    val_rot = extrair_campo_rotulado(texto_corpo, ["SIZE", "Game Size", "Tamanho", "TOTAL SIZE"])
     if val_rot:
-        m = re.search(r"[0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB)", val_rot, flags=re.IGNORECASE)
+        m = re.search(r"([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))", val_rot, flags=re.IGNORECASE)
         if m:
-            return re.sub(r"\s+", " ", m.group(0)).replace(",", ".").strip()
+            return re.sub(r"\s+", " ", m.group(1)).replace(",", ".").strip()
+
+    if texto_corpo:
+        m_geral = re.search(
+            r"(?:size|tamanho|total)[^0-9]{0,20}([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))",
+            texto_corpo,
+            flags=re.IGNORECASE,
+        )
+        if m_geral:
+            return re.sub(r"\s+", " ", m_geral.group(1)).replace(",", ".").strip()
     return ""
 
 
 def extrair_extra(texto_corpo):
     extras = []
     source_val = extrair_campo_rotulado(texto_corpo, ["SOURCE", "Source"])
-    if source_val and len(source_val) <= 35:
+    if source_val and len(source_val) <= 45:
         extras.append(source_val)
 
     for pat in (
@@ -141,6 +163,8 @@ def url_parece_anuncio_ou_invalida(url):
     if not url or not url.startswith(("http://", "https://", "magnet:")):
         return True
     u = url.lower().strip()
+    if "utm_source=challenge" in u or "utm_campaign=" in u:
+        return True
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
         return True
     if any(p in u for p in ("/error", "referrer", "vpn", "adblock", "popup")):
@@ -169,6 +193,25 @@ def fechar_abas_anuncio(context, paginas_seguras):
                 pass
 
 
+def aguardar_desafio_cloudflare(page, max_segundos=12):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        try:
+            titulo = (page.title() or "").lower()
+            corpo = (page.inner_text("body") or "").lower()[:600]
+            em_desafio = (
+                "just a moment" in titulo
+                or "checking your browser" in corpo
+                or "verify you are human" in corpo
+                or "challenge-platform" in (page.content() or "").lower()[:2500]
+            )
+            if not em_desafio:
+                return
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+
+
 def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
     links_extraidos = {}
     aba = None
@@ -177,7 +220,8 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
         aba = context.new_page()
         aba.set_default_timeout(25000)
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        aba.wait_for_timeout(3500)
+        aguardar_desafio_cloudflare(aba, max_segundos=10)
+        aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
         try:
@@ -345,7 +389,8 @@ def extrair_dados_rexagames(url_alvo):
 
         try:
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_timeout(4000)
+            aguardar_desafio_cloudflare(page, max_segundos=12)
+            page.wait_for_timeout(3000)
             fechar_abas_anuncio(context, paginas_seguras)
 
             titulo_completo = ""
@@ -363,8 +408,16 @@ def extrair_dados_rexagames(url_alvo):
             try:
                 texto_corpo = page.evaluate(
                     """() => {
+                        const linhas = [];
+                        document.querySelectorAll('tr, dl, .flex, .grid, li').forEach(el => {
+                            const txt = (el.innerText || '').trim();
+                            if (txt && txt.length < 220 && /size|version|source|build/i.test(txt)) {
+                                linhas.push(txt.replace(/\\s*\\n+\\s*/g, ' : '));
+                            }
+                        });
                         const root = document.querySelector('main, article, .container, body');
-                        return root ? (root.innerText || '') : '';
+                        const baseTxt = root ? (root.innerText || '') : '';
+                        return linhas.join('\\n') + '\\n' + baseTxt;
                     }"""
                 ) or ""
             except Exception:
@@ -391,13 +444,18 @@ def extrair_dados_rexagames(url_alvo):
                     )
                     for src in imgs:
                         s = (src or "").strip()
-                        if s.startswith("http") and "logo" not in s.lower() and "icon" not in s.lower():
+                        if (
+                            s.startswith("http")
+                            and not url_parece_anuncio_ou_invalida(s)
+                            and "logo" not in s.lower()
+                            and "icon" not in s.lower()
+                        ):
                             foto_url = s
                             break
                 except Exception:
                     pass
 
-            if foto_url:
+            if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
             btn_dl_jogo = page.locator(
@@ -465,8 +523,28 @@ def extrair_dados_rexagames(url_alvo):
 
             if zeilink_url:
                 resultado["links"] = extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras)
-                if not resultado["links"]:
-                    resultado["links"] = {"zeilink": zeilink_url}
+
+            # Fallback adicional: qualquer link válido fora de domínio bloqueado no DOM
+            if not resultado["links"]:
+                links_dom = page.evaluate(
+                    """() => {
+                        const out = [];
+                        document.querySelectorAll('a[href]').forEach(a => {
+                            const h = (a.getAttribute('href') || '').trim();
+                            const t = (a.innerText || a.textContent || '').trim();
+                            if (h.startsWith('http')) out.push({href: h, texto: t});
+                        });
+                        return out;
+                    }"""
+                ) or []
+                for item in links_dom:
+                    h = item.get("href") or ""
+                    if not url_parece_anuncio_ou_invalida(h):
+                        chave = normalizar_chave_servidor(item.get("texto") or "", h)
+                        if chave not in resultado["links"]:
+                            resultado["links"][chave] = h
+                        if len(resultado["links"]) >= 5:
+                            break
 
         except Exception as e:
             print(f"❌ Erro ao extrair '{url_alvo}': {e}")
@@ -479,7 +557,7 @@ def extrair_dados_rexagames(url_alvo):
 def salvar_jogo_firebase(dados_novos):
     id_jogo = dados_novos["id"]
     if not dados_novos.get("links"):
-        print(f"⚠️ Nenhum link encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
+        print(f"⚠️ Nenhum link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
         return False
 
     try:
