@@ -471,8 +471,9 @@ def extrair_dados_rexagames(url_alvo):
             except Exception:
                 texto_corpo = ""
 
+            resumo_texto = re.sub(r"\s+", " ", texto_corpo)[:220]
             print(f"📄 Título na página: {titulo_completo!r}")
-            print(f"📝 Trecho do texto: {re.sub(r'\\s+', ' ', texto_corpo)[:220]!r}")
+            print(f"📝 Trecho do texto: {resumo_texto!r}")
 
             resultado["nome"] = limpar_nome_jogo(titulo_completo, id_jogo)
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
@@ -509,7 +510,6 @@ def extrair_dados_rexagames(url_alvo):
             if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
-            # 1º clique: botão "Download" na página do jogo
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
@@ -520,7 +520,6 @@ def extrair_dados_rexagames(url_alvo):
                 page.wait_for_timeout(2500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
-            # 2º clique: dentro do modal ("Direct (ZeiLink)" -> botão "Download") para abrir ZeiLink
             zeilink_url = ""
             antes_paginas = list(context.pages)
 
