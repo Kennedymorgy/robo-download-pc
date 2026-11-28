@@ -78,7 +78,6 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
     if not texto_corpo:
         return ""
     for rot in rotulos:
-        # Formato em linhas separadas (ex.: "SIZE\n54.87 GB" ou "SIZE : 54.87 GB")
         m = re.search(
             rf"(?:^|\n)\s*{re.escape(rot)}\s*[:\-–—]?\s*\n?\s*([^\n\r]+)",
             texto_corpo,
@@ -213,6 +212,11 @@ def aguardar_desafio_cloudflare(page, max_segundos=12):
 
 
 def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
+    """
+    Passo 3: dentro da página do ZeiLink, lê cada servidor/opção disponível
+    (Filesyard, Datanodes, Fileditch, Vikingfile, Datavaults, FileQ, etc.)
+    e monta um dicionário com cada alternativa única.
+    """
     links_extraidos = {}
     aba = None
 
@@ -220,10 +224,11 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
         aba = context.new_page()
         aba.set_default_timeout(25000)
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        aguardar_desafio_cloudflare(aba, max_segundos=10)
+        aguardar_desafio_cloudflare(aba, max_segundos=12)
         aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
+        # Marca checkbox de confirmação se existir na tela do ZeiLink
         try:
             aba.evaluate(
                 """() => {
@@ -231,10 +236,11 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                     if (cb && !cb.checked) cb.click();
                 }"""
             )
-            aba.wait_for_timeout(500)
+            aba.wait_for_timeout(600)
         except Exception:
             pass
 
+        # Coleta nomes das abas/servidores de transferência exibidos na tela
         nomes_servidores = aba.evaluate(
             """() => {
                 const out = [];
@@ -265,11 +271,12 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                 except Exception:
                     pass
 
-            hrefs_diretos = aba.evaluate(
+            # Busca links diretos ou em atributos data-* dentro da aba atual
+            links_candidatos = aba.evaluate(
                 """() => {
                     const urls = [];
-                    document.querySelectorAll('a[href]').forEach(a => {
-                        const h = (a.getAttribute('href') || '').trim();
+                    document.querySelectorAll('a[href], button[data-href], [data-url], [data-link]').forEach(el => {
+                        const h = (el.getAttribute('href') || el.getAttribute('data-href') || el.getAttribute('data-url') || el.getAttribute('data-link') || '').trim();
                         if (h.startsWith('http')) urls.push(h);
                     });
                     return urls;
@@ -277,11 +284,12 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
             ) or []
 
             url_servidor = ""
-            for h in hrefs_diretos:
+            for h in links_candidatos:
                 if "zeilink.net" not in h.lower() and not url_parece_anuncio_ou_invalida(h):
                     url_servidor = h
                     break
 
+            # Se não houver href direto ainda, clica no botão Descarregar/Download da opção
             if not url_servidor:
                 antes_p = list(context.pages)
                 url_antes = aba.url
@@ -291,7 +299,7 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                     ).last
                     if dl_btn.count() > 0:
                         dl_btn.click(timeout=4000)
-                        prazo = time.time() + 8.0
+                        prazo = time.time() + 9.0
                         while time.time() < prazo:
                             aba.wait_for_timeout(700)
                             for p_extra in list(context.pages):
@@ -458,6 +466,7 @@ def extrair_dados_rexagames(url_alvo):
             if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
+            # 1º clique: botão "Download" na página do jogo
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download')"
             ).first
@@ -467,6 +476,7 @@ def extrair_dados_rexagames(url_alvo):
                 page.wait_for_timeout(2000)
                 fechar_abas_anuncio(context, paginas_seguras)
 
+            # 2º clique: dentro do modal ("Direct (ZeiLink)" -> botão "Download") para abrir ZeiLink
             zeilink_url = ""
             antes_paginas = list(context.pages)
 
@@ -522,9 +532,12 @@ def extrair_dados_rexagames(url_alvo):
             fechar_abas_anuncio(context, paginas_seguras)
 
             if zeilink_url:
+                print(f"🔗 ZeiLink encontrado: {zeilink_url}")
                 resultado["links"] = extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras)
+            else:
+                print("⚠️ ZeiLink não apareceu após os cliques no modal.")
 
-            # Fallback adicional: qualquer link válido fora de domínio bloqueado no DOM
+            # Fallback adicional: links externos válidos no DOM
             if not resultado["links"]:
                 links_dom = page.evaluate(
                     """() => {
