@@ -213,12 +213,6 @@ def aguardar_desafio_cloudflare(page, max_segundos=12):
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
-    """
-    Dentro da página do ZeiLink:
-    - Coleta tamanho e versão caso estejam visíveis ali
-    - Percorre cada servidor/opção (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
-    - Captura o link de cada alternativa via DOM, popup ou tráfego de rede
-    """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": ""}
     urls_rede_zeilink = []
@@ -300,8 +294,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     pass
 
             url_servidor = ""
-
-            # 1) Verifica links diretos ou atributos no DOM da opção selecionada
             links_candidatos = aba.evaluate(
                 """() => {
                     const urls = [];
@@ -318,7 +310,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     url_servidor = h
                     break
 
-            # 2) Clica no botão Descarregar / Download e observa popups, URL ou requisições de rede
             if not url_servidor:
                 antes_p = list(context.pages)
                 url_antes = aba.url
@@ -401,6 +392,8 @@ def extrair_dados_rexagames(url_alvo):
         "links": {},
     }
 
+    urls_rede_gerais = []
+
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
@@ -430,6 +423,16 @@ def extrair_dados_rexagames(url_alvo):
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
 
+        def ao_requisitar(req):
+            try:
+                u = (req.url or "").strip()
+                if u.startswith("http") and ("zeilink" in u.lower() or not url_parece_anuncio_ou_invalida(u)):
+                    if u not in urls_rede_gerais:
+                        urls_rede_gerais.append(u)
+            except Exception:
+                pass
+
+        page.on("request", ao_requisitar)
         paginas_seguras = {page}
 
         try:
@@ -468,6 +471,9 @@ def extrair_dados_rexagames(url_alvo):
             except Exception:
                 texto_corpo = ""
 
+            print(f"📄 Título na página: {titulo_completo!r}")
+            print(f"📝 Trecho do texto: {re.sub(r'\\s+', ' ', texto_corpo)[:220]!r}")
+
             resultado["nome"] = limpar_nome_jogo(titulo_completo, id_jogo)
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
@@ -505,12 +511,13 @@ def extrair_dados_rexagames(url_alvo):
 
             # 1º clique: botão "Download" na página do jogo
             btn_dl_jogo = page.locator(
-                "button:has-text('Download'), a:has-text('Download')"
+                "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
+            print(f"🔘 Botões Download encontrados na página: {btn_dl_jogo.count()}")
             if btn_dl_jogo.count() > 0:
                 btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
                 btn_dl_jogo.click(timeout=5000)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(2500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
             # 2º clique: dentro do modal ("Direct (ZeiLink)" -> botão "Download") para abrir ZeiLink
@@ -532,7 +539,7 @@ def extrair_dados_rexagames(url_alvo):
                     "[role='dialog'] button:has-text('Download'), [role='dialog'] a:has-text('Download'), .modal button:has-text('Download'), .modal a:has-text('Download')"
                 ).first
                 if modal_dl.count() == 0:
-                    todos_dl = page.locator("button:has-text('Download'), a:has-text('Download')")
+                    todos_dl = page.locator("button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')")
                     if todos_dl.count() > 1:
                         modal_dl = todos_dl.nth(1)
 
@@ -566,6 +573,12 @@ def extrair_dados_rexagames(url_alvo):
                         if zeilink_url:
                             break
 
+            if not zeilink_url:
+                for u_net in urls_rede_gerais:
+                    if "zeilink.net" in u_net.lower():
+                        zeilink_url = u_net
+                        break
+
             fechar_abas_anuncio(context, paginas_seguras)
 
             if zeilink_url:
@@ -578,8 +591,9 @@ def extrair_dados_rexagames(url_alvo):
                     resultado["versao"] = meta_z["versao"]
             else:
                 print("⚠️ ZeiLink não apareceu após os cliques no modal.")
+                if urls_rede_gerais:
+                    print(f"🌐 URLs observadas na rede: {urls_rede_gerais[:8]}")
 
-            # Fallback adicional: links externos válidos no DOM
             if not resultado["links"]:
                 links_dom = page.evaluate(
                     """() => {
