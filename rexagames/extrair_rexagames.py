@@ -224,12 +224,6 @@ def tentar_ler_clipboard(aba):
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
-    """
-    Dentro da página do ZeiLink:
-    - Coleta tamanho e versão caso estejam visíveis ali
-    - Percorre cada servidor/opção (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
-    - Testa botão de copiar e/ou cliques em Descarregar (voltando e clicando se abrir anúncio)
-    """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": ""}
     urls_rede_zeilink = []
@@ -239,7 +233,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         try:
             u = (req.url or "").strip()
             if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
-                urls_rede_zeilink.append(u)
+                if u not in urls_rede_zeilink:
+                    urls_rede_zeilink.append(u)
         except Exception:
             pass
 
@@ -247,13 +242,14 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         try:
             u = (resp.url or "").strip()
             if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
-                urls_rede_zeilink.append(u)
+                if u not in urls_rede_zeilink:
+                    urls_rede_zeilink.append(u)
             ct = (resp.headers.get("content-type") or "").lower()
             if "json" in ct or "text" in ct:
                 corpo = resp.text() or ""
                 for achado in re.findall(r"https?://[^\s\"'<>\\]+", corpo):
                     limpo = achado.rstrip("\\").strip()
-                    if not url_parece_anuncio_ou_invalida(limpo):
+                    if not url_parece_anuncio_ou_invalida(limpo) and limpo not in urls_rede_zeilink:
                         urls_rede_zeilink.append(limpo)
         except Exception:
             pass
@@ -274,6 +270,10 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             texto_z = aba.inner_text("body") or ""
         except Exception:
             texto_z = ""
+
+        resumo_z = re.sub(r"\s+", " ", texto_z)[:200]
+        print(f"🧭 ZeiLink title: {aba.title()!r} | url: {aba.url!r}")
+        print(f"🧭 ZeiLink texto: {resumo_z!r}")
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
@@ -308,6 +308,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             }"""
         ) or []
 
+        print(f"🗂️ Servidores detectados no ZeiLink: {nomes_servidores}")
+
         if not nomes_servidores:
             nomes_servidores = [""]
 
@@ -328,13 +330,11 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
 
             url_servidor = ""
 
-            # 1) Tenta botão de copiar ao lado do arquivo/botão Descarregar
             try:
                 btn_copiar = aba.locator(
                     "button[title*='copy' i], button[aria-label*='copy' i], button:has-text('Copy'), button:has-text('Copiar')"
                 ).first
                 if btn_copiar.count() == 0:
-                    # Botão pequeno logo antes do botão Descarregar
                     dl_ref = aba.locator("a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')").last
                     if dl_ref.count() > 0:
                         btn_copiar = dl_ref.locator("xpath=preceding-sibling::button[1]").first
@@ -348,7 +348,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             except Exception:
                 pass
 
-            # 2) Verifica links diretos ou atributos data-* no DOM
             if not url_servidor:
                 links_candidatos = aba.evaluate(
                     """() => {
@@ -373,9 +372,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                         url_servidor = h
                         break
 
-            # 3) Clica em Descarregar / Download (até 2 tentativas caso o 1º clique abra anúncio)
             if not url_servidor:
-                for tentativa in range(2):
+                for _ in range(2):
                     antes_p = list(context.pages)
                     url_antes = aba.url
                     try:
@@ -433,6 +431,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     while f"{chave_base}_{idx}" in links_extraidos:
                         idx += 1
                     links_extraidos[f"{chave_base}_{idx}"] = url_servidor
+
+        if not links_extraidos and urls_rede_zeilink:
+            print(f"🌐 URLs de rede no ZeiLink: {urls_rede_zeilink[:6]}")
 
     except Exception as e:
         print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}")
@@ -564,7 +565,6 @@ def extrair_dados_rexagames(url_alvo):
             if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
-            # 1º clique: botão "Download" na página do jogo
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
@@ -574,7 +574,6 @@ def extrair_dados_rexagames(url_alvo):
                 page.wait_for_timeout(2500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
-            # 2º clique: dentro do modal para abrir ZeiLink
             zeilink_url = ""
             antes_paginas = list(context.pages)
 
