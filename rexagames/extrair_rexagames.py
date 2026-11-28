@@ -19,6 +19,7 @@ FIREBASE_DB_URL = (
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
+HEADLESS_MODE = os.environ.get("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
@@ -47,7 +48,7 @@ DOMINIOS_IGNORADOS = (
 )
 
 
-def obter_ref_firebase(id_jogo):
+def obter_ref_firebase(caminho=""):
     if not FIREBASE_CREDENTIALS_JSON:
         raise RuntimeError("FIREBASE_CREDENTIALS_JSON não configurado nos Secrets do GitHub.")
 
@@ -56,7 +57,8 @@ def obter_ref_firebase(id_jogo):
         cred = credentials.Certificate(info)
         firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DB_URL})
 
-    return db.reference(f"jogos/{id_jogo}")
+    destino = f"jogos/{caminho.strip('/')}" if caminho else "jogos"
+    return db.reference(destino)
 
 
 def gerar_id_jogo(url_origem):
@@ -217,11 +219,19 @@ def pagina_em_desafio_cloudflare(page):
         return False
 
 
-def aguardar_desafio_cloudflare(page, max_segundos=10):
+def aguardar_desafio_cloudflare(page, max_segundos=16):
     prazo = time.time() + max_segundos
+    passo = 0
     while time.time() < prazo:
         if not pagina_em_desafio_cloudflare(page):
             return False
+        try:
+            page.mouse.move(300 + (passo * 45) % 600, 220 + (passo * 35) % 300)
+            if passo % 4 == 3:
+                page.mouse.click(520, 320)
+        except Exception:
+            pass
+        passo += 1
         page.wait_for_timeout(1000)
     return pagina_em_desafio_cloudflare(page)
 
@@ -251,9 +261,6 @@ def tentar_ler_clipboard(aba):
 
 
 def localizar_e_clicar_copiar(aba):
-    """
-    Clica no botão/ícone de copiar ao lado da linha do arquivo / botão Descarregar.
-    """
     seletores = [
         "button[title*='copy' i]",
         "button[aria-label*='copy' i]",
@@ -288,13 +295,37 @@ def localizar_e_clicar_copiar(aba):
     return False
 
 
-def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
-    """
-    Dentro da página do ZeiLink:
-    - Percorre todas as opções de servidor (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
-    - Usa o botão de copiar em cada opção, fechando anúncios e voltando pro ZeiLink
-      se o clique disparar redirecionamento/anúncio antes de copiar
-    """
+def criar_navegador(p, headless=True):
+    browser = p.chromium.launch(
+        headless=headless,
+        args=[
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--window-size=1366,768",
+        ],
+    )
+    context = browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1366, "height": 768},
+        locale="en-US",
+        permissions=["clipboard-read", "clipboard-write"],
+    )
+    page = context.new_page()
+    if stealth_sync:
+        stealth_sync(page)
+    else:
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+    return browser, context, page
+
+
+def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
     aba = None
@@ -304,10 +335,15 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         aba.set_default_timeout(25000)
 
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=10)
+        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=16)
+        if bloqueado and esperar_manual_seg > 0:
+            print(f"⏳ Aguardando {esperar_manual_seg}s caso queira resolver o desafio na janela...")
+            aba.wait_for_timeout(esperar_manual_seg * 1000)
+            bloqueado = pagina_em_desafio_cloudflare(aba)
+
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
-            print("🛡️ ZeiLink exigiu verificação anti-bot neste IP. Guardando metadados e ZeiLink...")
+            print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.")
             return links_extraidos, meta_zeilink
 
         aba.wait_for_timeout(2000)
@@ -373,7 +409,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
 
             url_servidor = ""
 
-            # Tenta copiar até 3 vezes por opção: se abrir anúncio ou sair da página, volta e tenta de novo
             for _ in range(3):
                 if aba.url != zeilink_url:
                     try:
@@ -399,7 +434,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     aba.wait_for_timeout(500)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
 
-                    # Se o clique redirecionou a própria aba para um link válido fora do ZeiLink
                     if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
                         url_servidor = aba.url
                         try:
@@ -440,7 +474,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
     return links_extraidos, meta_zeilink
 
 
-def extrair_dados_rexagames(url_alvo):
+def extrair_dados_rexagames(url_alvo, headless=True):
     print(f"🔎 Extraindo RexaGames: {url_alvo}")
     id_jogo = gerar_id_jogo(url_alvo)
 
@@ -457,40 +491,12 @@ def extrair_dados_rexagames(url_alvo):
     }
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--window-size=1366,768",
-            ],
-        )
-
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1366, "height": 768},
-            locale="en-US",
-            permissions=["clipboard-read", "clipboard-write"],
-        )
-
-        page = context.new_page()
-        if stealth_sync:
-            stealth_sync(page)
-        else:
-            page.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
-
+        browser, context, page = criar_navegador(p, headless=headless)
         paginas_seguras = {page}
 
         try:
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
-            aguardar_desafio_cloudflare(page, max_segundos=12)
+            aguardar_desafio_cloudflare(page, max_segundos=14)
             page.wait_for_timeout(3000)
             fechar_abas_anuncio(context, paginas_seguras)
 
@@ -627,7 +633,10 @@ def extrair_dados_rexagames(url_alvo):
             if zeilink_url:
                 resultado["zeilink"] = zeilink_url
                 print(f"🔗 ZeiLink encontrado: {zeilink_url}")
-                links_z, meta_z = extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras)
+                espera = 20 if not headless else 0
+                links_z, meta_z = extrair_links_e_dados_zeilink(
+                    context, zeilink_url, paginas_seguras, esperar_manual_seg=espera
+                )
                 resultado["links"] = links_z
                 if not resultado["tamanho"] and meta_z.get("tamanho"):
                     resultado["tamanho"] = meta_z["tamanho"]
@@ -738,6 +747,48 @@ def salvar_jogo_firebase(dados_novos):
         return False
 
 
+def resolver_pendentes_zeilink_local(headless=False):
+    """
+    No PC: lê os jogos no Firebase que já têm 'zeilink' mas ainda não têm 'links',
+    extrai os links no navegador local e atualiza o nó 'links' no Firebase.
+    """
+    todos = obter_ref_firebase().get() or {}
+    if not isinstance(todos, dict):
+        print("⚠️ Nenhum jogo encontrado no Firebase.")
+        return
+
+    pendentes = []
+    for id_jogo, item in todos.items():
+        if not isinstance(item, dict):
+            continue
+        z_url = (item.get("zeilink") or "").strip()
+        links_atuais = item.get("links") or {}
+        if z_url and not links_atuais:
+            pendentes.append((id_jogo, z_url))
+
+    if not pendentes:
+        print("✅ Nenhum jogo com ZeiLink pendente de links no Firebase.")
+        return
+
+    print(f"🖥️ {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.")
+    with sync_playwright() as p:
+        browser, context, page = criar_navegador(p, headless=headless)
+        paginas_seguras = {page}
+
+        for id_jogo, z_url in pendentes:
+            print(f"\n🔗 Resolvendo ZeiLink local para '{id_jogo}': {z_url}")
+            links_z, _ = extrair_links_e_dados_zeilink(
+                context, z_url, paginas_seguras, esperar_manual_seg=25 if not headless else 0
+            )
+            if links_z:
+                obter_ref_firebase(id_jogo).child("links").set(links_z)
+                print(f"✅ Links salvos para '{id_jogo}':", json.dumps(links_z, indent=2, ensure_ascii=False))
+            else:
+                print(f"⚠️ Ainda sem links para '{id_jogo}'.")
+
+        browser.close()
+
+
 def registrar_na_lista(url_alvo):
     pasta = os.path.dirname(ARQUIVO_JOGOS)
     if pasta:
@@ -754,34 +805,43 @@ def registrar_na_lista(url_alvo):
         print(f"📝 Adicionado ao {ARQUIVO_JOGOS}: {url_alvo}")
 
 
-def processar_url(url_alvo):
+def processar_url(url_alvo, headless=True):
     url_limpa = (url_alvo or "").strip()
     if not url_limpa.startswith(("http://", "https://")):
         print(f"⚠️ URL inválida ignorada: {url_alvo}")
         return
 
     print("\n==================================================")
-    dados = extrair_dados_rexagames(url_limpa)
+    dados = extrair_dados_rexagames(url_limpa, headless=headless)
     ok = salvar_jogo_firebase(dados)
     if ok:
         registrar_na_lista(url_limpa)
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a not in ("--force", "--no-force")]
-    if "--force" in sys.argv[1:]:
+    raw_args = sys.argv[1:]
+    flags = {a for a in raw_args if a.startswith("--")}
+    args = [a for a in raw_args if not a.startswith("--")]
+
+    if "--force" in flags:
         FORCE_UPDATE = True
-    elif "--no-force" in sys.argv[1:]:
+    elif "--no-force" in flags:
         FORCE_UPDATE = False
 
-    if args and args[0].strip().startswith("http"):
-        processar_url(args[0].strip())
+    headless_exec = HEADLESS_MODE
+    if "--local" in flags or "--headed" in flags:
+        headless_exec = False
+
+    if "--pendentes" in flags:
+        resolver_pendentes_zeilink_local(headless=headless_exec)
+    elif args and args[0].strip().startswith("http"):
+        processar_url(args[0].strip(), headless=headless_exec)
     elif os.path.exists(ARQUIVO_JOGOS):
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
             urls = [linha.strip() for linha in f if linha.strip() and not linha.strip().startswith("#")]
 
         print(f"🤖 Modo automático iniciado. {len(urls)} jogo(s) no {ARQUIVO_JOGOS}.")
         for u in urls:
-            processar_url(u)
+            processar_url(u, headless=headless_exec)
     else:
         print(f"⚠️ Nenhum '{ARQUIVO_JOGOS}' encontrado e nenhuma URL manual passada.")
