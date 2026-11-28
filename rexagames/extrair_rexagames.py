@@ -182,6 +182,53 @@ def url_parece_anuncio_ou_invalida(url):
     return False
 
 
+def url_imagem_valida(url):
+    if not url:
+        return False
+    u = url.lower().strip()
+    if u.startswith("data:image/svg+xml"):
+        return False
+    if any(bad in u for bad in ("cloudflare", "doubleclick", "googlesyndication", "favicon", "avatar", "logo", "icon")):
+        return False
+    return True
+
+
+def extrair_foto_pagina(page, url_alvo):
+    candidatos = []
+    try:
+        og = page.locator('meta[property="og:image"], meta[name="twitter:image"]').first
+        if og.count() > 0:
+            c = (og.get_attribute("content") or "").strip()
+            if c:
+                candidatos.append(c)
+    except Exception:
+        pass
+
+    try:
+        imgs = page.evaluate(
+            """() => {
+                const list = [];
+                document.querySelectorAll('img').forEach(img => {
+                    const src = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || '';
+                    const rect = img.getBoundingClientRect();
+                    const area = (rect.width || 0) * (rect.height || 0);
+                    if (src) list.push({src: src.trim(), area});
+                });
+                list.sort((a, b) => b.area - a.area);
+                return list.map(x => x.src);
+            }"""
+        ) or []
+        candidatos.extend(imgs)
+    except Exception:
+        pass
+
+    for cand in candidatos:
+        full = urljoin(url_alvo, cand)
+        if url_imagem_valida(full):
+            return full
+    return ""
+
+
 def normalizar_chave_servidor(nome_srv, url=""):
     base = (nome_srv or "").strip()
     if not base and url:
@@ -534,36 +581,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
             resultado["extra"] = extrair_extra(texto_corpo)
-
-            foto_url = ""
-            try:
-                og_img = page.locator('meta[property="og:image"]').first
-                if og_img.count() > 0:
-                    foto_url = (og_img.get_attribute("content") or "").strip()
-            except Exception:
-                pass
-
-            if not foto_url:
-                try:
-                    imgs = page.eval_on_selector_all(
-                        "main img, article img, img",
-                        """els => els.map(e => e.getAttribute('src') || e.getAttribute('data-src') || '')""",
-                    )
-                    for src in imgs:
-                        s = (src or "").strip()
-                        if (
-                            s.startswith("http")
-                            and not url_parece_anuncio_ou_invalida(s)
-                            and "logo" not in s.lower()
-                            and "icon" not in s.lower()
-                        ):
-                            foto_url = s
-                            break
-                except Exception:
-                    pass
-
-            if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
-                resultado["foto"] = urljoin(url_alvo, foto_url)
+            resultado["foto"] = extrair_foto_pagina(page, url_alvo)
 
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
@@ -669,6 +687,8 @@ def salvar_jogo_firebase(dados_novos):
         if not isinstance(atual, dict):
             atual = {}
 
+        foto_final = dados_novos.get("foto") or atual.get("foto") or ""
+        zeilink_final = dados_novos.get("zeilink") or atual.get("zeilink") or ""
         links_finais = dict(dados_novos.get("links") or {})
         if not links_finais and isinstance(atual.get("links"), dict) and atual.get("links"):
             links_filtrados = {
@@ -683,8 +703,8 @@ def salvar_jogo_firebase(dados_novos):
         mudou_extra = (atual.get("extra") or "") != (dados_novos.get("extra") or "")
         mudou_nome = (atual.get("nome") or "") != (dados_novos.get("nome") or "")
         mudou_tamanho = (atual.get("tamanho") or "") != (dados_novos.get("tamanho") or "")
-        mudou_foto = (atual.get("foto") or "") != (dados_novos.get("foto") or "")
-        mudou_zeilink = (atual.get("zeilink") or "") != (dados_novos.get("zeilink") or "")
+        mudou_foto = (atual.get("foto") or "") != foto_final
+        mudou_zeilink = (atual.get("zeilink") or "") != zeilink_final
 
         if not FORCE_UPDATE and not any((
             mudou_links,
@@ -723,8 +743,8 @@ def salvar_jogo_firebase(dados_novos):
             "versao": dados_novos["versao"],
             "extra": dados_novos["extra"],
             "tamanho": dados_novos["tamanho"],
-            "foto": dados_novos["foto"],
-            "zeilink": dados_novos["zeilink"],
+            "foto": foto_final,
+            "zeilink": zeilink_final,
             "links": links_finais,
             "url_origem": dados_novos["url_origem"],
             "fonte": "rexagames",
@@ -736,6 +756,7 @@ def salvar_jogo_firebase(dados_novos):
             f"Versão: {payload['versao'] or '-'} | "
             f"Extra: {payload['extra'] or '-'} | "
             f"Tamanho: {payload['tamanho'] or '-'} | "
+            f"Foto: {'sim' if payload['foto'] else 'não'} | "
             f"ZeiLink: {payload['zeilink'] or '-'} | "
             f"Links: {len(payload['links'])}"
         )
@@ -748,10 +769,6 @@ def salvar_jogo_firebase(dados_novos):
 
 
 def resolver_pendentes_zeilink_local(headless=False):
-    """
-    No PC: lê os jogos no Firebase que já têm 'zeilink' mas ainda não têm 'links',
-    extrai os links no navegador local e atualiza o nó 'links' no Firebase.
-    """
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
         print("⚠️ Nenhum jogo encontrado no Firebase.")
