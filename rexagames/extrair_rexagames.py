@@ -28,6 +28,8 @@ DOMINIOS_IGNORADOS = (
     "realintelligence360.com",
     "cloudflare.com",
     "challenges.cloudflare.com",
+    "cloudflarecaptcha.com",
+    "dnstest.dev",
     "doubleclick.net",
     "googlesyndication",
     "google-analytics",
@@ -194,28 +196,39 @@ def fechar_abas_anuncio(context, paginas_seguras):
                 pass
 
 
-def aguardar_desafio_cloudflare(page, max_segundos=12):
+def pagina_em_desafio_cloudflare(page):
+    try:
+        titulo = (page.title() or "").lower()
+        corpo = (page.inner_text("body") or "").lower()[:600]
+        html_topo = (page.content() or "").lower()[:2500]
+        return (
+            "just a moment" in titulo
+            or "checking your browser" in corpo
+            or "verify you are human" in corpo
+            or "performing security verification" in corpo
+            or "challenge-platform" in html_topo
+        )
+    except Exception:
+        return False
+
+
+def aguardar_desafio_cloudflare(page, max_segundos=10):
     prazo = time.time() + max_segundos
     while time.time() < prazo:
-        try:
-            titulo = (page.title() or "").lower()
-            corpo = (page.inner_text("body") or "").lower()[:600]
-            em_desafio = (
-                "just a moment" in titulo
-                or "checking your browser" in corpo
-                or "verify you are human" in corpo
-                or "challenge-platform" in (page.content() or "").lower()[:2500]
-            )
-            if not em_desafio:
-                return
-        except Exception:
-            pass
+        if not pagina_em_desafio_cloudflare(page):
+            return False
         page.wait_for_timeout(1000)
+    return pagina_em_desafio_cloudflare(page)
 
 
 def tentar_ler_clipboard(aba):
     try:
-        txt = (aba.evaluate("async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }") or "").strip()
+        txt = (
+            aba.evaluate(
+                "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
+            )
+            or ""
+        ).strip()
         if txt and not url_parece_anuncio_ou_invalida(txt):
             return txt
     except Exception:
@@ -224,8 +237,13 @@ def tentar_ler_clipboard(aba):
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
+    """
+    Dentro da página do ZeiLink:
+    - Detecta se o IP do runner ficou preso na verificação da Cloudflare
+    - Se liberar a página, lê tamanho/versão e tenta extrair cada opção de servidor
+    """
     links_extraidos = {}
-    meta_zeilink = {"tamanho": "", "versao": ""}
+    meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
     urls_rede_zeilink = []
     aba = None
 
@@ -261,8 +279,13 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         aba.on("response", ao_responder_zeilink)
 
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        aguardar_desafio_cloudflare(aba, max_segundos=12)
-        aba.wait_for_timeout(2500)
+        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=10)
+        if bloqueado:
+            meta_zeilink["bloqueado_bot"] = True
+            print("🛡️ ZeiLink exigiu verificação anti-bot neste IP. Guardando metadados e ZeiLink...")
+            return links_extraidos, meta_zeilink
+
+        aba.wait_for_timeout(2000)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
         texto_z = ""
@@ -270,10 +293,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             texto_z = aba.inner_text("body") or ""
         except Exception:
             texto_z = ""
-
-        resumo_z = re.sub(r"\s+", " ", texto_z)[:200]
-        print(f"🧭 ZeiLink title: {aba.title()!r} | url: {aba.url!r}")
-        print(f"🧭 ZeiLink texto: {resumo_z!r}")
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
@@ -308,8 +327,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             }"""
         ) or []
 
-        print(f"🗂️ Servidores detectados no ZeiLink: {nomes_servidores}")
-
         if not nomes_servidores:
             nomes_servidores = [""]
 
@@ -335,7 +352,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     "button[title*='copy' i], button[aria-label*='copy' i], button:has-text('Copy'), button:has-text('Copiar')"
                 ).first
                 if btn_copiar.count() == 0:
-                    dl_ref = aba.locator("a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')").last
+                    dl_ref = aba.locator(
+                        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
+                    ).last
                     if dl_ref.count() > 0:
                         btn_copiar = dl_ref.locator("xpath=preceding-sibling::button[1]").first
                 if btn_copiar.count() > 0:
@@ -432,9 +451,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                         idx += 1
                     links_extraidos[f"{chave_base}_{idx}"] = url_servidor
 
-        if not links_extraidos and urls_rede_zeilink:
-            print(f"🌐 URLs de rede no ZeiLink: {urls_rede_zeilink[:6]}")
-
     except Exception as e:
         print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}")
     finally:
@@ -454,6 +470,7 @@ def extrair_dados_rexagames(url_alvo):
     resultado = {
         "id": id_jogo,
         "url_origem": url_alvo,
+        "zeilink": "",
         "nome": id_jogo.replace("-", " ").title(),
         "versao": "",
         "extra": "",
@@ -592,7 +609,9 @@ def extrair_dados_rexagames(url_alvo):
                     "[role='dialog'] button:has-text('Download'), [role='dialog'] a:has-text('Download'), .modal button:has-text('Download'), .modal a:has-text('Download')"
                 ).first
                 if modal_dl.count() == 0:
-                    todos_dl = page.locator("button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')")
+                    todos_dl = page.locator(
+                        "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
+                    )
                     if todos_dl.count() > 1:
                         modal_dl = todos_dl.nth(1)
 
@@ -629,6 +648,7 @@ def extrair_dados_rexagames(url_alvo):
             fechar_abas_anuncio(context, paginas_seguras)
 
             if zeilink_url:
+                resultado["zeilink"] = zeilink_url
                 print(f"🔗 ZeiLink encontrado: {zeilink_url}")
                 links_z, meta_z = extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras)
                 resultado["links"] = links_z
@@ -649,8 +669,12 @@ def extrair_dados_rexagames(url_alvo):
 
 def salvar_jogo_firebase(dados_novos):
     id_jogo = dados_novos["id"]
-    if not dados_novos.get("links"):
-        print(f"⚠️ Nenhum link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
+    tem_metadados = any(
+        bool(dados_novos.get(campo))
+        for campo in ("nome", "versao", "extra", "tamanho", "foto", "zeilink")
+    )
+    if not dados_novos.get("links") and not tem_metadados:
+        print(f"⚠️ Nenhum dado ou link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
         return False
 
     try:
@@ -659,12 +683,17 @@ def salvar_jogo_firebase(dados_novos):
         if not isinstance(atual, dict):
             atual = {}
 
-        mudou_links = (atual.get("links") or {}) != (dados_novos.get("links") or {})
+        links_finais = dict(dados_novos.get("links") or {})
+        if not links_finais and isinstance(atual.get("links"), dict) and atual.get("links"):
+            links_finais = dict(atual.get("links"))
+
+        mudou_links = (atual.get("links") or {}) != links_finais
         mudou_versao = (atual.get("versao") or "") != (dados_novos.get("versao") or "")
         mudou_extra = (atual.get("extra") or "") != (dados_novos.get("extra") or "")
         mudou_nome = (atual.get("nome") or "") != (dados_novos.get("nome") or "")
         mudou_tamanho = (atual.get("tamanho") or "") != (dados_novos.get("tamanho") or "")
         mudou_foto = (atual.get("foto") or "") != (dados_novos.get("foto") or "")
+        mudou_zeilink = (atual.get("zeilink") or "") != (dados_novos.get("zeilink") or "")
 
         if not FORCE_UPDATE and not any((
             mudou_links,
@@ -673,6 +702,7 @@ def salvar_jogo_firebase(dados_novos):
             mudou_nome,
             mudou_tamanho,
             mudou_foto,
+            mudou_zeilink,
         )):
             print(
                 f"⏩ '{id_jogo}' sem alterações em links, versão ou extra "
@@ -693,6 +723,8 @@ def salvar_jogo_firebase(dados_novos):
             motivos.append("tamanho")
         if mudou_foto:
             motivos.append("foto")
+        if mudou_zeilink:
+            motivos.append("zeilink")
 
         payload = {
             "id": id_jogo,
@@ -701,7 +733,8 @@ def salvar_jogo_firebase(dados_novos):
             "extra": dados_novos["extra"],
             "tamanho": dados_novos["tamanho"],
             "foto": dados_novos["foto"],
-            "links": dados_novos["links"],
+            "zeilink": dados_novos["zeilink"],
+            "links": links_finais,
             "url_origem": dados_novos["url_origem"],
             "fonte": "rexagames",
         }
@@ -712,9 +745,11 @@ def salvar_jogo_firebase(dados_novos):
             f"Versão: {payload['versao'] or '-'} | "
             f"Extra: {payload['extra'] or '-'} | "
             f"Tamanho: {payload['tamanho'] or '-'} | "
+            f"ZeiLink: {payload['zeilink'] or '-'} | "
             f"Links: {len(payload['links'])}"
         )
-        print("🔗 Links gravados:", json.dumps(payload["links"], indent=2, ensure_ascii=False))
+        if payload["links"]:
+            print("🔗 Links gravados:", json.dumps(payload["links"], indent=2, ensure_ascii=False))
         return True
     except Exception as e:
         print(f"❌ Erro ao salvar no Firebase: {e}")
