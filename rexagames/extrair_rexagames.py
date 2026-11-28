@@ -24,6 +24,7 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
+    "zeilink.net",
     "cloudflare.com",
     "challenges.cloudflare.com",
     "doubleclick.net",
@@ -85,7 +86,7 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
         )
         if m:
             val = re.sub(r"\s+", " ", m.group(1)).strip()
-            if val and val.upper() not in ("SIZE", "VERSION", "SOURCE", "BUILD", "PLATFORM"):
+            if val and val.upper() not in ("SIZE", "VERSION", "SOURCE", "BUILD", "PLATFORM", "TOTAL"):
                 return val
 
         m2 = re.search(
@@ -117,7 +118,7 @@ def extrair_versao(titulo_completo, texto_corpo):
 
 
 def extrair_tamanho(texto_corpo):
-    val_rot = extrair_campo_rotulado(texto_corpo, ["SIZE", "Game Size", "Tamanho", "TOTAL SIZE"])
+    val_rot = extrair_campo_rotulado(texto_corpo, ["SIZE", "Game Size", "Tamanho", "TOTAL SIZE", "Total"])
     if val_rot:
         m = re.search(r"([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))", val_rot, flags=re.IGNORECASE)
         if m:
@@ -125,7 +126,7 @@ def extrair_tamanho(texto_corpo):
 
     if texto_corpo:
         m_geral = re.search(
-            r"(?:size|tamanho|total)[^0-9]{0,20}([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))",
+            r"(?:total|size|tamanho)[^0-9]{0,20}([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))",
             texto_corpo,
             flags=re.IGNORECASE,
         )
@@ -211,24 +212,45 @@ def aguardar_desafio_cloudflare(page, max_segundos=12):
         page.wait_for_timeout(1000)
 
 
-def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
+def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
     """
-    Passo 3: dentro da página do ZeiLink, lê cada servidor/opção disponível
-    (Filesyard, Datanodes, Fileditch, Vikingfile, Datavaults, FileQ, etc.)
-    e monta um dicionário com cada alternativa única.
+    Dentro da página do ZeiLink:
+    - Coleta tamanho e versão caso estejam visíveis ali
+    - Percorre cada servidor/opção (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
+    - Captura o link de cada alternativa via DOM, popup ou tráfego de rede
     """
     links_extraidos = {}
+    meta_zeilink = {"tamanho": "", "versao": ""}
+    urls_rede_zeilink = []
     aba = None
+
+    def ao_requisitar_zeilink(req):
+        try:
+            u = (req.url or "").strip()
+            if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
+                urls_rede_zeilink.append(u)
+        except Exception:
+            pass
 
     try:
         aba = context.new_page()
         aba.set_default_timeout(25000)
+        aba.on("request", ao_requisitar_zeilink)
+
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
         aguardar_desafio_cloudflare(aba, max_segundos=12)
         aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
-        # Marca checkbox de confirmação se existir na tela do ZeiLink
+        texto_z = ""
+        try:
+            texto_z = aba.inner_text("body") or ""
+        except Exception:
+            texto_z = ""
+
+        meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
+        meta_zeilink["versao"] = extrair_versao("", texto_z)
+
         try:
             aba.evaluate(
                 """() => {
@@ -240,7 +262,6 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
         except Exception:
             pass
 
-        # Coleta nomes das abas/servidores de transferência exibidos na tela
         nomes_servidores = aba.evaluate(
             """() => {
                 const out = [];
@@ -248,9 +269,12 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                 for (const el of els) {
                     const txt = (el.innerText || el.textContent || '').trim();
                     if (!txt || txt.length > 35) continue;
-                    if (/^(filesyard|datanodes|fileditch|vikingfile|datavaults|fileq|1fichier|gofile|pixeldrain|buzzheavier|megadb)(\s*\d+)?$/i.test(txt)) {
-                        const limpo = txt.replace(/\\s*\\d+$/, '').trim();
-                        if (!out.includes(limpo)) out.push(limpo);
+                    const m = txt.match(/^(filesyard|datanodes|fileditch|vikingfile|datavaults|fileq|1fichier|gofile|pixeldrain|buzzheavier|megadb)(?:\\s*\\d+)?$/i);
+                    if (m) {
+                        const limpo = m[1].trim();
+                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {
+                            out.push(limpo);
+                        }
                     }
                 }
                 return out;
@@ -261,17 +285,23 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
             nomes_servidores = [""]
 
         for srv in nomes_servidores:
+            inicio_rede = len(urls_rede_zeilink)
             if srv:
                 try:
-                    btn_srv = aba.get_by_text(re.compile(rf"^\s*{re.escape(srv)}\s*\d*\s*$", re.I)).first
+                    btn_srv = aba.locator(
+                        f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
+                    ).first
                     if btn_srv.count() > 0:
+                        btn_srv.scroll_into_view_if_needed(timeout=3000)
                         btn_srv.click(timeout=4000)
                         aba.wait_for_timeout(1200)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
                 except Exception:
                     pass
 
-            # Busca links diretos ou em atributos data-* dentro da aba atual
+            url_servidor = ""
+
+            # 1) Verifica links diretos ou atributos no DOM da opção selecionada
             links_candidatos = aba.evaluate(
                 """() => {
                     const urls = [];
@@ -283,13 +313,12 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                 }"""
             ) or []
 
-            url_servidor = ""
             for h in links_candidatos:
-                if "zeilink.net" not in h.lower() and not url_parece_anuncio_ou_invalida(h):
+                if not url_parece_anuncio_ou_invalida(h):
                     url_servidor = h
                     break
 
-            # Se não houver href direto ainda, clica no botão Descarregar/Download da opção
+            # 2) Clica no botão Descarregar / Download e observa popups, URL ou requisições de rede
             if not url_servidor:
                 antes_p = list(context.pages)
                 url_antes = aba.url
@@ -298,6 +327,7 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                         "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
                     ).last
                     if dl_btn.count() > 0:
+                        dl_btn.scroll_into_view_if_needed(timeout=3000)
                         dl_btn.click(timeout=4000)
                         prazo = time.time() + 9.0
                         while time.time() < prazo:
@@ -305,7 +335,7 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                             for p_extra in list(context.pages):
                                 if p_extra not in antes_p and p_extra != aba:
                                     u_aba = (p_extra.url or "").strip()
-                                    if "zeilink.net" not in u_aba.lower() and not url_parece_anuncio_ou_invalida(u_aba):
+                                    if not url_parece_anuncio_ou_invalida(u_aba):
                                         url_servidor = u_aba
                                     try:
                                         p_extra.close()
@@ -313,10 +343,17 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
                                         pass
                             if url_servidor:
                                 break
-                            if aba.url and aba.url != url_antes and "zeilink.net" not in aba.url.lower():
-                                if not url_parece_anuncio_ou_invalida(aba.url):
-                                    url_servidor = aba.url
+
+                            if aba.url and aba.url != url_antes and not url_parece_anuncio_ou_invalida(aba.url):
+                                url_servidor = aba.url
+                                break
+
+                            for u_net in urls_rede_zeilink[inicio_rede:]:
+                                if not url_parece_anuncio_ou_invalida(u_net):
+                                    url_servidor = u_net
                                     break
+                            if url_servidor:
+                                break
                 except Exception:
                     pass
 
@@ -346,7 +383,7 @@ def extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras):
             except Exception:
                 pass
 
-    return links_extraidos
+    return links_extraidos, meta_zeilink
 
 
 def extrair_dados_rexagames(url_alvo):
@@ -533,7 +570,12 @@ def extrair_dados_rexagames(url_alvo):
 
             if zeilink_url:
                 print(f"🔗 ZeiLink encontrado: {zeilink_url}")
-                resultado["links"] = extrair_links_dentro_zeilink(context, zeilink_url, paginas_seguras)
+                links_z, meta_z = extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras)
+                resultado["links"] = links_z
+                if not resultado["tamanho"] and meta_z.get("tamanho"):
+                    resultado["tamanho"] = meta_z["tamanho"]
+                if not resultado["versao"] and meta_z.get("versao"):
+                    resultado["versao"] = meta_z["versao"]
             else:
                 print("⚠️ ZeiLink não apareceu após os cliques no modal.")
 
