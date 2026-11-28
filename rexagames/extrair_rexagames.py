@@ -307,7 +307,26 @@ def tentar_ler_clipboard(aba):
     return ""
 
 
+def preparar_banner_zeilink(aba):
+    try:
+        aba.evaluate(
+            """() => {
+                const cb = document.querySelector('input[type="checkbox"]');
+                if (cb && !cb.checked) cb.click();
+                const btns = Array.from(document.querySelectorAll('button'));
+                const fechar = btns.find(b => /fechar|close/i.test((b.innerText || '').trim()));
+                if (fechar) fechar.click();
+            }"""
+        )
+        aba.wait_for_timeout(400)
+    except Exception:
+        pass
+
+
 def localizar_e_clicar_copiar(aba):
+    """
+    Clica no botão/ícone de copiar ao lado do botão Descarregar/Download.
+    """
     seletores = [
         "button[title*='copy' i]",
         "button[aria-label*='copy' i]",
@@ -339,6 +358,12 @@ def localizar_e_clicar_copiar(aba):
             btn_pai.click(timeout=3500)
             return True
 
+        # Fallback por coordenada logo à esquerda do botão Descarregar/Download
+        box = dl_ref.bounding_box()
+        if box and box.get("x", 0) > 25:
+            aba.mouse.click(box["x"] - 22, box["y"] + box["height"] / 2)
+            return True
+
     return False
 
 
@@ -359,7 +384,7 @@ def criar_navegador(p, headless=True):
             "Chrome/124.0.0.0 Safari/537.36"
         ),
         viewport={"width": 1366, "height": 768},
-        locale="en-US",
+        locale="pt-PT",
         permissions=["clipboard-read", "clipboard-write"],
     )
     page = context.new_page()
@@ -395,6 +420,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
         aba.wait_for_timeout(2000)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
+        preparar_banner_zeilink(aba)
 
         texto_z = ""
         try:
@@ -404,17 +430,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
-
-        try:
-            aba.evaluate(
-                """() => {
-                    const cb = document.querySelector('input[type="checkbox"]');
-                    if (cb && !cb.checked) cb.click();
-                }"""
-            )
-            aba.wait_for_timeout(500)
-        except Exception:
-            pass
 
         nomes_servidores = aba.evaluate(
             """() => {
@@ -456,11 +471,13 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
             url_servidor = ""
 
-            for _ in range(3):
+            # Tenta copiar até 4 vezes por opção: se abrir anúncio ou sair da página, volta e tenta de novo
+            for _ in range(4):
                 if aba.url != zeilink_url:
                     try:
                         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
                         aba.wait_for_timeout(1500)
+                        preparar_banner_zeilink(aba)
                         if srv:
                             btn_srv = aba.locator(
                                 f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
@@ -478,7 +495,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     clicou = localizar_e_clicar_copiar(aba)
                     if not clicou:
                         break
-                    aba.wait_for_timeout(500)
+                    aba.wait_for_timeout(600)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
 
                     if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
