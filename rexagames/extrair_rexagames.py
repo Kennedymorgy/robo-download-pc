@@ -166,7 +166,12 @@ def url_parece_anuncio_ou_invalida(url):
     if not url or not url.startswith(("http://", "https://", "magnet:")):
         return True
     u = url.lower().strip()
-    if "utm_source=challenge" in u or "utm_campaign=" in u or "click_id=" in u or "/click?key=" in u:
+    if (
+        "utm_source=" in u
+        or "utm_campaign=" in u
+        or "click_id=" in u
+        or "/click?key=" in u
+    ):
         return True
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
         return True
@@ -221,6 +226,15 @@ def aguardar_desafio_cloudflare(page, max_segundos=10):
     return pagina_em_desafio_cloudflare(page)
 
 
+def limpar_clipboard(aba):
+    try:
+        aba.evaluate(
+            "async () => { try { await navigator.clipboard.writeText(''); } catch(e) {} }"
+        )
+    except Exception:
+        pass
+
+
 def tentar_ler_clipboard(aba):
     try:
         txt = (
@@ -236,47 +250,58 @@ def tentar_ler_clipboard(aba):
     return ""
 
 
+def localizar_e_clicar_copiar(aba):
+    """
+    Clica no botão/ícone de copiar ao lado da linha do arquivo / botão Descarregar.
+    """
+    seletores = [
+        "button[title*='copy' i]",
+        "button[aria-label*='copy' i]",
+        "button[title*='copiar' i]",
+        "button[aria-label*='copiar' i]",
+        "button:has-text('Copy')",
+        "button:has-text('Copiar')",
+    ]
+    for sel in seletores:
+        loc = aba.locator(sel).first
+        if loc.count() > 0:
+            loc.scroll_into_view_if_needed(timeout=2500)
+            loc.click(timeout=3500)
+            return True
+
+    dl_ref = aba.locator(
+        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
+    ).last
+    if dl_ref.count() > 0:
+        btn_vizinho = dl_ref.locator("xpath=preceding-sibling::button[1]").first
+        if btn_vizinho.count() > 0:
+            btn_vizinho.scroll_into_view_if_needed(timeout=2500)
+            btn_vizinho.click(timeout=3500)
+            return True
+
+        btn_pai = dl_ref.locator("xpath=../button[1]").first
+        if btn_pai.count() > 0:
+            btn_pai.scroll_into_view_if_needed(timeout=2500)
+            btn_pai.click(timeout=3500)
+            return True
+
+    return False
+
+
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
     """
     Dentro da página do ZeiLink:
-    - Detecta se o IP do runner ficou preso na verificação da Cloudflare
-    - Se liberar a página, lê tamanho/versão e tenta extrair cada opção de servidor
+    - Percorre todas as opções de servidor (Filesyard, Datanodes, Fileditch, Vikingfile, etc.)
+    - Usa o botão de copiar em cada opção, fechando anúncios e voltando pro ZeiLink
+      se o clique disparar redirecionamento/anúncio antes de copiar
     """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
-    urls_rede_zeilink = []
     aba = None
-
-    def ao_requisitar_zeilink(req):
-        try:
-            u = (req.url or "").strip()
-            if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
-                if u not in urls_rede_zeilink:
-                    urls_rede_zeilink.append(u)
-        except Exception:
-            pass
-
-    def ao_responder_zeilink(resp):
-        try:
-            u = (resp.url or "").strip()
-            if u.startswith("http") and not url_parece_anuncio_ou_invalida(u):
-                if u not in urls_rede_zeilink:
-                    urls_rede_zeilink.append(u)
-            ct = (resp.headers.get("content-type") or "").lower()
-            if "json" in ct or "text" in ct:
-                corpo = resp.text() or ""
-                for achado in re.findall(r"https?://[^\s\"'<>\\]+", corpo):
-                    limpo = achado.rstrip("\\").strip()
-                    if not url_parece_anuncio_ou_invalida(limpo) and limpo not in urls_rede_zeilink:
-                        urls_rede_zeilink.append(limpo)
-        except Exception:
-            pass
 
     try:
         aba = context.new_page()
         aba.set_default_timeout(25000)
-        aba.on("request", ao_requisitar_zeilink)
-        aba.on("response", ao_responder_zeilink)
 
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
         bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=10)
@@ -304,7 +329,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     if (cb && !cb.checked) cb.click();
                 }"""
             )
-            aba.wait_for_timeout(600)
+            aba.wait_for_timeout(500)
         except Exception:
             pass
 
@@ -330,8 +355,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         if not nomes_servidores:
             nomes_servidores = [""]
 
+        urls_ja_coletadas = set()
+
         for srv in nomes_servidores:
-            inicio_rede = len(urls_rede_zeilink)
             if srv:
                 try:
                     btn_srv = aba.locator(
@@ -340,108 +366,59 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
                     if btn_srv.count() > 0:
                         btn_srv.scroll_into_view_if_needed(timeout=3000)
                         btn_srv.click(timeout=4000)
-                        aba.wait_for_timeout(1200)
+                        aba.wait_for_timeout(1000)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
                 except Exception:
                     pass
 
             url_servidor = ""
 
-            try:
-                btn_copiar = aba.locator(
-                    "button[title*='copy' i], button[aria-label*='copy' i], button:has-text('Copy'), button:has-text('Copiar')"
-                ).first
-                if btn_copiar.count() == 0:
-                    dl_ref = aba.locator(
-                        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
-                    ).last
-                    if dl_ref.count() > 0:
-                        btn_copiar = dl_ref.locator("xpath=preceding-sibling::button[1]").first
-                if btn_copiar.count() > 0:
-                    btn_copiar.click(timeout=2500)
-                    aba.wait_for_timeout(400)
-                    fechar_abas_anuncio(context, paginas_seguras | {aba})
-                    clip_url = tentar_ler_clipboard(aba)
-                    if clip_url:
-                        url_servidor = clip_url
-            except Exception:
-                pass
-
-            if not url_servidor:
-                links_candidatos = aba.evaluate(
-                    """() => {
-                        const urls = [];
-                        document.querySelectorAll('a[href], button[data-href], [data-url], [data-link], [data-clipboard-text]').forEach(el => {
-                            const h = (
-                                el.getAttribute('href') ||
-                                el.getAttribute('data-href') ||
-                                el.getAttribute('data-url') ||
-                                el.getAttribute('data-link') ||
-                                el.getAttribute('data-clipboard-text') ||
-                                ''
-                            ).trim();
-                            if (h.startsWith('http')) urls.push(h);
-                        });
-                        return urls;
-                    }"""
-                ) or []
-
-                for h in links_candidatos:
-                    if not url_parece_anuncio_ou_invalida(h):
-                        url_servidor = h
+            # Tenta copiar até 3 vezes por opção: se abrir anúncio ou sair da página, volta e tenta de novo
+            for _ in range(3):
+                if aba.url != zeilink_url:
+                    try:
+                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
+                        aba.wait_for_timeout(1500)
+                        if srv:
+                            btn_srv = aba.locator(
+                                f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
+                            ).first
+                            if btn_srv.count() > 0:
+                                btn_srv.click(timeout=4000)
+                                aba.wait_for_timeout(900)
+                    except Exception:
                         break
 
-            if not url_servidor:
-                for _ in range(2):
-                    antes_p = list(context.pages)
-                    url_antes = aba.url
-                    try:
-                        dl_btn = aba.locator(
-                            "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
-                        ).last
-                        if dl_btn.count() == 0:
-                            break
-                        dl_btn.scroll_into_view_if_needed(timeout=3000)
-                        dl_btn.click(timeout=4000)
-                        prazo = time.time() + 7.0
-                        while time.time() < prazo:
-                            aba.wait_for_timeout(600)
-                            for p_extra in list(context.pages):
-                                if p_extra not in antes_p and p_extra != aba:
-                                    u_aba = (p_extra.url or "").strip()
-                                    if not url_parece_anuncio_ou_invalida(u_aba):
-                                        url_servidor = u_aba
-                                    try:
-                                        p_extra.close()
-                                    except Exception:
-                                        pass
-                            if url_servidor:
-                                break
+                fechar_abas_anuncio(context, paginas_seguras | {aba})
+                limpar_clipboard(aba)
 
-                            if aba.url and aba.url != url_antes and not url_parece_anuncio_ou_invalida(aba.url):
-                                url_servidor = aba.url
-                                break
+                try:
+                    clicou = localizar_e_clicar_copiar(aba)
+                    if not clicou:
+                        break
+                    aba.wait_for_timeout(500)
+                    fechar_abas_anuncio(context, paginas_seguras | {aba})
 
-                            for u_net in urls_rede_zeilink[inicio_rede:]:
-                                if not url_parece_anuncio_ou_invalida(u_net):
-                                    url_servidor = u_net
-                                    break
-                            if url_servidor:
-                                break
-                    except Exception:
-                        pass
-
-                    if aba.url != zeilink_url:
+                    # Se o clique redirecionou a própria aba para um link válido fora do ZeiLink
+                    if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
+                        url_servidor = aba.url
                         try:
                             aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                            aba.wait_for_timeout(1500)
+                            aba.wait_for_timeout(1200)
                         except Exception:
-                            break
-
-                    if url_servidor:
+                            pass
                         break
 
+                    clip_url = tentar_ler_clipboard(aba)
+                    if clip_url and clip_url not in urls_ja_coletadas:
+                        url_servidor = clip_url
+                        break
+                except Exception:
+                    aba.wait_for_timeout(500)
+                    fechar_abas_anuncio(context, paginas_seguras | {aba})
+
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
+                urls_ja_coletadas.add(url_servidor)
                 chave_base = normalizar_chave_servidor(srv, url_servidor)
                 if chave_base not in links_extraidos:
                     links_extraidos[chave_base] = url_servidor
@@ -685,7 +662,12 @@ def salvar_jogo_firebase(dados_novos):
 
         links_finais = dict(dados_novos.get("links") or {})
         if not links_finais and isinstance(atual.get("links"), dict) and atual.get("links"):
-            links_finais = dict(atual.get("links"))
+            links_filtrados = {
+                k: v for k, v in atual.get("links").items()
+                if not url_parece_anuncio_ou_invalida(v or "")
+            }
+            if links_filtrados:
+                links_finais = links_filtrados
 
         mudou_links = (atual.get("links") or {}) != links_finais
         mudou_versao = (atual.get("versao") or "") != (dados_novos.get("versao") or "")
