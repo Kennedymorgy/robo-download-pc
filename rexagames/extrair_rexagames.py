@@ -30,6 +30,12 @@ DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
+# Perfil de ambiente PC real (timezone, idioma, resolução e geolocalização)
+PC_TIMEZONE = os.environ.get("PC_TIMEZONE") or "Africa/Maputo"
+PC_LOCALE = os.environ.get("PC_LOCALE") or "pt-MZ"
+PC_LAT = float(os.environ.get("PC_LAT") or "-25.9692")
+PC_LON = float(os.environ.get("PC_LON") or "32.5732")
+
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
     "zeilink.net",
@@ -284,14 +290,15 @@ def normalizar_chave_servidor(nome_srv, url=""):
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
+    """Fecha na hora qualquer aba/popup de anúncio aberta além das páginas seguras."""
     fechadas = 0
     for p in list(context.pages):
         if p not in paginas_seguras:
             try:
-                u = (p.url or "")[:80]
+                u = (p.url or "")[:90]
                 p.close()
                 fechadas += 1
-                dbg(f"Fechou aba extra/anúncio: {u}")
+                dbg(f"Fechou anúncio na hora: {u}")
             except Exception as e:
                 dbg(f"Falha ao fechar aba extra: {e}")
     return fechadas
@@ -380,7 +387,7 @@ def tentar_ler_clipboard(aba):
         except Exception:
             pass
 
-        aba.wait_for_timeout(350)
+        aba.wait_for_timeout(300)
 
     dbg("Clipboard não retornou URL válida após tentativas.")
     return ""
@@ -401,7 +408,7 @@ def preparar_banner_zeilink(aba):
             }"""
         )
         dbg(f"Banner ZeiLink: {info}")
-        aba.wait_for_timeout(600)
+        aba.wait_for_timeout(500)
     except Exception as e:
         dbg(f"Erro ao preparar banner ZeiLink: {e}")
 
@@ -577,6 +584,7 @@ def robo2_extrair_zeilink_http(zeilink_url):
             "Chrome/124.0.0.0 Safari/537.36"
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": f"{PC_LOCALE},pt;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": "https://rexagames.com/",
     }
 
@@ -603,7 +611,10 @@ def robo2_extrair_zeilink_http(zeilink_url):
 
 
 def criar_navegador(p, headless=True):
-    dbg(f"Iniciando Chromium (headless={headless}, stealth={'sim' if stealth_sync else 'não'})")
+    dbg(
+        f"Iniciando Chromium PC (headless={headless}, stealth={'sim' if stealth_sync else 'não'}, "
+        f"locale={PC_LOCALE}, tz={PC_TIMEZONE})"
+    )
     browser = p.chromium.launch(
         headless=headless,
         args=[
@@ -620,8 +631,10 @@ def criar_navegador(p, headless=True):
             "Chrome/124.0.0.0 Safari/537.36"
         ),
         viewport={"width": 1366, "height": 768},
-        locale="pt-PT",
-        permissions=["clipboard-read", "clipboard-write"],
+        locale=PC_LOCALE,
+        timezone_id=PC_TIMEZONE,
+        geolocation={"latitude": PC_LAT, "longitude": PC_LON},
+        permissions=["clipboard-read", "clipboard-write", "geolocation"],
     )
     page = context.new_page()
     if stealth_sync:
@@ -659,7 +672,8 @@ def _coletar_servidores_em_alvo(alvo):
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
     """
-    Robô 1 (Browser interativo) com fallback automático para Robô 2 (HTTP).
+    Robô 1 (Browser interativo com fechamento imediato de anúncios)
+    com fallback automático para Robô 2 (HTTP).
     """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
@@ -671,11 +685,20 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
         dbg(f"[Robô 1 - Browser] Abrindo ZeiLink: {zeilink_url}")
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
+        fechar_abas_anuncio(context, paginas_seguras | {aba})
+
         bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25, rotulo="ZeiLink")
+        fechar_abas_anuncio(context, paginas_seguras | {aba})
+
         if bloqueado and esperar_manual_seg > 0:
             print(f"⏳ Aguardando {esperar_manual_seg}s caso queira resolver o desafio na janela...", flush=True)
-            aba.wait_for_timeout(esperar_manual_seg * 1000)
-            bloqueado = pagina_em_desafio_cloudflare(aba)
+            prazo_man = time.time() + esperar_manual_seg
+            while time.time() < prazo_man:
+                fechar_abas_anuncio(context, paginas_seguras | {aba})
+                if not pagina_em_desafio_cloudflare(aba):
+                    bloqueado = False
+                    break
+                aba.wait_for_timeout(1000)
 
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
@@ -689,11 +712,13 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 meta_zeilink["versao"] = meta_b2["versao"]
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(3000)
+        aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
+        fechar_abas_anuncio(context, paginas_seguras | {aba})
         aba.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        aba.wait_for_timeout(1000)
+        aba.wait_for_timeout(900)
+        fechar_abas_anuncio(context, paginas_seguras | {aba})
 
         texto_z = ""
         try:
@@ -730,7 +755,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     if btn_srv.count() > 0:
                         btn_srv.scroll_into_view_if_needed(timeout=3500)
                         btn_srv.click(timeout=4500)
-                        aba.wait_for_timeout(1200)
+                        aba.wait_for_timeout(400)
+                        fechar_abas_anuncio(context, paginas_seguras | {aba})
+                        aba.wait_for_timeout(700)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
                         dbg(f"Selecionou servidor '{srv}'")
                 except Exception as e:
@@ -747,15 +774,16 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                             break
             if href_dir and href_dir not in urls_ja_coletadas:
                 url_servidor = href_dir
-                dbg(f"Capturou href direto sem clique: {url_servidor}")
+                dbg(f"Capturou href direto: {url_servidor}")
 
             if not url_servidor:
-                for tentativa in range(1, 6):
+                for tentativa in range(1, 7):
                     if aba.url != zeilink_url:
                         dbg(f"URL mudou para '{aba.url}', voltando para '{zeilink_url}' (tentativa {tentativa})")
                         try:
                             aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-                            aba.wait_for_timeout(1600)
+                            aba.wait_for_timeout(1200)
+                            fechar_abas_anuncio(context, paginas_seguras | {aba})
                             preparar_banner_zeilink(aba)
                             if srv:
                                 btn_srv = aba.locator(
@@ -763,7 +791,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                                 ).first
                                 if btn_srv.count() > 0:
                                     btn_srv.click(timeout=4500)
-                                    aba.wait_for_timeout(1000)
+                                    aba.wait_for_timeout(400)
+                                    fechar_abas_anuncio(context, paginas_seguras | {aba})
+                                    aba.wait_for_timeout(600)
                         except Exception as e:
                             dbg(f"Falha ao voltar pro ZeiLink: {e}")
                             break
@@ -775,7 +805,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                         clicou = localizar_e_clicar_copiar(aba)
                         if not clicou:
                             break
-                        aba.wait_for_timeout(800)
+                        aba.wait_for_timeout(350)
+                        fechar_abas_anuncio(context, paginas_seguras | {aba})
+                        aba.wait_for_timeout(450)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
                         if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
@@ -783,7 +815,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                             dbg(f"Capturou URL por redirecionamento da aba: {url_servidor}")
                             try:
                                 aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-                                aba.wait_for_timeout(1400)
+                                aba.wait_for_timeout(1100)
+                                fechar_abas_anuncio(context, paginas_seguras | {aba})
                             except Exception:
                                 pass
                             break
@@ -794,10 +827,10 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                             dbg(f"Capturou URL do clipboard na tentativa {tentativa}: {url_servidor}")
                             break
                         elif clip_url and clip_url in urls_ja_coletadas:
-                            dbg(f"URL repetida já coletada ({clip_url}), tentando novamente ({tentativa}/5)...")
+                            dbg(f"URL repetida já coletada ({clip_url}), tentando novamente ({tentativa}/6)...")
                     except Exception as e:
                         dbg(f"Erro na tentativa {tentativa} de copiar '{srv}': {e}")
-                        aba.wait_for_timeout(600)
+                        aba.wait_for_timeout(400)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
@@ -854,8 +887,9 @@ def extrair_dados_rexagames(url_alvo, headless=True):
         try:
             dbg(f"Navegando para RexaGames: {url_alvo}")
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
+            fechar_abas_anuncio(context, paginas_seguras)
             aguardar_desafio_cloudflare(page, max_segundos=25, rotulo="RexaGames")
-            page.wait_for_timeout(4000)
+            page.wait_for_timeout(3500)
             fechar_abas_anuncio(context, paginas_seguras)
             dbg(f"RexaGames carregou | URL atual: '{page.url}' | Title: '{page.title()}'")
 
@@ -909,7 +943,10 @@ def extrair_dados_rexagames(url_alvo, headless=True):
             if btn_dl_jogo.count() > 0:
                 btn_dl_jogo.scroll_into_view_if_needed(timeout=4500)
                 btn_dl_jogo.click(timeout=6000)
-                page.wait_for_timeout(3500)
+                page.wait_for_timeout(1200)
+                fechar_abas_anuncio(context, paginas_seguras)
+                page.wait_for_timeout(2000)
+                fechar_abas_anuncio(context, paginas_seguras)
 
             zeilink_url = ""
             for p_aberta in list(context.pages):
@@ -951,14 +988,18 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
                     prazo = time.time() + 15.0
                     while time.time() < prazo:
-                        page.wait_for_timeout(800)
+                        page.wait_for_timeout(600)
                         for p_nova in list(context.pages):
                             u_nova = (p_nova.url or "").strip()
                             if "zeilink.net" in u_nova.lower():
                                 zeilink_url = u_nova
                                 break
-                            if p_nova not in antes_paginas and u_nova:
-                                dbg(f"Nova aba detectada durante modal: {u_nova}")
+                            if p_nova not in antes_paginas and u_nova and "zeilink.net" not in u_nova.lower():
+                                dbg(f"Fechando anúncio aberto durante modal: {u_nova[:80]}")
+                                try:
+                                    p_nova.close()
+                                except Exception:
+                                    pass
                         if zeilink_url:
                             break
 
