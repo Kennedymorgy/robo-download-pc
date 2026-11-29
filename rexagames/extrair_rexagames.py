@@ -80,8 +80,9 @@ def limpar_nome_jogo(titulo_raw, id_jogo):
     t = (titulo_raw or "").strip()
     t = re.sub(r"\s*[\|\-–—]\s*RexaGames.*$", "", t, flags=re.IGNORECASE).strip()
     t = re.sub(r"\s*Free\s*Download.*$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s*\([^)]*\)\s*", " ", t).strip()
     t = re.sub(r"\s+", " ", t).strip()
-    if t and t.lower() not in ("rexagames", "home", "just a moment...", "attention required!"):
+    if t and t.lower() not in ("rexagames", "home", "just a moment...", "um momento...", "attention required!"):
         return t
     return id_jogo.replace("-", " ").title()
 
@@ -113,6 +114,14 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
 
 
 def extrair_versao(titulo_completo, texto_corpo):
+    # Primeiro tenta pegar do título entre parênteses ex: (v1.3.0.0 + ALL DLCs + Online)
+    if titulo_completo:
+        for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
+            m_p = re.search(r"\bv?\d+(?:\.\d+){0,4}\b", parentese, flags=re.IGNORECASE)
+            if m_p:
+                v = m_p.group(0).strip()
+                return v if v.lower().startswith("v") else "v" + v
+
     val_rot = extrair_campo_rotulado(texto_corpo, ["VERSION", "Version"])
     if val_rot:
         m = re.search(r"v?\d+(?:\.\d+){0,4}", val_rot, flags=re.IGNORECASE)
@@ -146,28 +155,38 @@ def extrair_tamanho(texto_corpo):
     return ""
 
 
-def extrair_extra(texto_corpo):
-    extras = []
-    source_val = extrair_campo_rotulado(texto_corpo, ["SOURCE", "Source"])
-    if source_val and len(source_val) <= 45:
-        extras.append(source_val)
+def extrair_extra(titulo_completo, texto_corpo):
+    """
+    Extrai o 'extra' real do jogo (ex: 'ALL DLCs + Online', 'Multiplayer', 'Online Fix', 'DLCs'),
+    priorizando o que vem após a versão nos parênteses do título (ex: v1.3.0.0 + ALL DLCs + Online).
+    """
+    if titulo_completo:
+        for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
+            if "+" in parentese:
+                partes = [p.strip() for p in parentese.split("+") if p.strip()]
+                # Remove a parte que é só versão (ex: v1.3.0.0)
+                partes_sem_ver = [
+                    p for p in partes
+                    if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
+                ]
+                if partes_sem_ver:
+                    return " + ".join(partes_sem_ver).strip()
 
+    extras = []
     for pat in (
-        r"\+\s*Multiplayer(?:\s*Fix)?",
-        r"\+\s*Online(?:\s*Fix)?",
-        r"\+\s*All\s*(?:DLCs?|add-ons?)",
+        r"All\s*DLCs?\s*\+\s*Online(?:\s*Fix)?",
+        r"All\s*DLCs?\s*\+\s*Multiplayer(?:\s*Fix)?",
+        r"Multiplayer(?:\s*Fix)?",
+        r"Online(?:\s*Fix)?",
         r"All\s*DLCs?",
-        r"Deluxe\s*Edition",
-        r"Complete\s*Edition",
-        r"Gold\s*Edition",
-        r"Ultimate\s*Edition",
+        r"DLCs?",
     ):
-        for achado in re.findall(pat, texto_corpo or "", flags=re.IGNORECASE):
+        for achado in re.findall(pat, f"{titulo_completo or ''}\n{texto_corpo or ''}", flags=re.IGNORECASE):
             limpo = re.sub(r"\s+", " ", achado).strip()
             if limpo.lower() not in [x.lower() for x in extras]:
                 extras.append(limpo)
 
-    return " ".join(extras).strip()
+    return " + ".join(extras).strip()
 
 
 def url_parece_anuncio_ou_invalida(url):
@@ -268,6 +287,7 @@ def pagina_em_desafio_cloudflare(page):
         html_topo = (page.content() or "").lower()[:2500]
         return (
             "just a moment" in titulo
+            or "um momento" in titulo
             or "checking your browser" in corpo
             or "verify you are human" in corpo
             or "performing security verification" in corpo
@@ -300,33 +320,52 @@ def aguardar_desafio_cloudflare(page, max_segundos=25, rotulo="página"):
 
 def limpar_clipboard(aba):
     try:
-        ok = aba.evaluate(
-            "async () => { try { await navigator.clipboard.writeText(''); return true; } catch(e) { return false; } }"
+        aba.evaluate(
+            "async () => { try { await navigator.clipboard.writeText(''); } catch(e) {} }"
         )
-        if not ok:
-            dbg("Clipboard writeText retornou false (sem permissão/foco no headless?).")
-    except Exception as e:
-        dbg(f"Erro ao limpar clipboard: {e}")
+    except Exception:
+        pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        r.clipboard_clear()
+        r.update()
+        r.destroy()
+    except Exception:
+        pass
 
 
 def tentar_ler_clipboard(aba):
-    try:
-        txt = (
-            aba.evaluate(
-                "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
-            )
-            or ""
-        ).strip()
-        if not txt:
-            dbg("Clipboard veio vazio após clique.")
-            return ""
-        dbg(f"Clipboard leu: '{txt[:120]}'")
-        if url_parece_anuncio_ou_invalida(txt):
-            dbg(f"Conteúdo do clipboard filtrado como anúncio/inválido: '{txt[:120]}'")
-            return ""
-        return txt
-    except Exception as e:
-        dbg(f"Erro ao ler clipboard: {e}")
+    for _ in range(4):
+        try:
+            txt = (
+                aba.evaluate(
+                    "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
+                )
+                or ""
+            ).strip()
+            if txt and not url_parece_anuncio_ou_invalida(txt):
+                dbg(f"Clipboard (navigator) leu URL válida: '{txt[:120]}'")
+                return txt
+        except Exception:
+            pass
+
+        try:
+            import tkinter as tk
+            r = tk.Tk()
+            r.withdraw()
+            txt_tk = (r.clipboard_get() or "").strip()
+            r.destroy()
+            if txt_tk and not url_parece_anuncio_ou_invalida(txt_tk):
+                dbg(f"Clipboard (tkinter) leu URL válida: '{txt_tk[:120]}'")
+                return txt_tk
+        except Exception:
+            pass
+
+        aba.wait_for_timeout(350)
+
+    dbg("Clipboard não retornou URL válida após tentativas.")
     return ""
 
 
@@ -647,7 +686,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
-            resultado["extra"] = extrair_extra(texto_corpo)
+            resultado["extra"] = extrair_extra(titulo_completo, texto_corpo)
             resultado["foto"] = extrair_foto_pagina(page, url_alvo)
             dbg(
                 f"Metadados RexaGames -> nome='{resultado['nome']}', versao='{resultado['versao']}', "
@@ -662,22 +701,28 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                 btn_dl_jogo.scroll_into_view_if_needed(timeout=4500)
                 btn_dl_jogo.click(timeout=6000)
                 page.wait_for_timeout(3500)
-                fechar_abas_anuncio(context, paginas_seguras)
 
             zeilink_url = ""
-            antes_paginas = list(context.pages)
-
-            zeilink_url = page.evaluate(
-                """() => {
-                    for (const a of document.querySelectorAll('a[href]')) {
-                        const h = (a.getAttribute('href') || '').trim();
-                        if (h.includes('zeilink.net')) return h;
-                    }
-                    return '';
-                }"""
-            ) or ""
+            for p_aberta in list(context.pages):
+                u_aberta = (p_aberta.url or "").strip()
+                if "zeilink.net" in u_aberta.lower():
+                    zeilink_url = u_aberta
+                    dbg(f"ZeiLink encontrado em aba aberta: {zeilink_url}")
+                    break
 
             if not zeilink_url:
+                zeilink_url = page.evaluate(
+                    """() => {
+                        for (const a of document.querySelectorAll('a[href]')) {
+                            const h = (a.getAttribute('href') || '').trim();
+                            if (h.includes('zeilink.net')) return h;
+                        }
+                        return '';
+                    }"""
+                ) or ""
+
+            if not zeilink_url:
+                antes_paginas = list(context.pages)
                 modal_dl = page.locator(
                     "[role='dialog'] button:has-text('Download'), [role='dialog'] a:has-text('Download'), .modal button:has-text('Download'), .modal a:has-text('Download')"
                 ).first
@@ -699,11 +744,12 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                     while time.time() < prazo:
                         page.wait_for_timeout(800)
                         for p_nova in list(context.pages):
-                            if p_nova not in antes_paginas:
-                                u_nova = (p_nova.url or "").strip()
-                                if "zeilink.net" in u_nova.lower():
-                                    zeilink_url = u_nova
-                                    break
+                            u_nova = (p_nova.url or "").strip()
+                            if "zeilink.net" in u_nova.lower():
+                                zeilink_url = u_nova
+                                break
+                            if p_nova not in antes_paginas and u_nova:
+                                dbg(f"Nova aba detectada durante modal: {u_nova}")
                         if zeilink_url:
                             break
 
@@ -762,7 +808,7 @@ def salvar_jogo_firebase(dados_novos):
 
         nome_final = dados_novos.get("nome") or atual.get("nome") or id_jogo.replace("-", " ").title()
         versao_final = dados_novos.get("versao") or atual.get("versao") or ""
-        extra_final = dados_novos.get("extra") or atual.get("extra") or ""
+        extra_final = dados_novos.get("extra") or ""
         tamanho_final = dados_novos.get("tamanho") or atual.get("tamanho") or ""
         foto_final = dados_novos.get("foto") or atual.get("foto") or ""
         zeilink_final = dados_novos.get("zeilink") or atual.get("zeilink") or ""
