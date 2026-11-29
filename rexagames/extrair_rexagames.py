@@ -20,6 +20,7 @@ FIREBASE_DB_URL = (
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
 HEADLESS_MODE = os.environ.get("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
+DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
@@ -46,6 +47,11 @@ DOMINIOS_IGNORADOS = (
     "cdn-cgi",
     "javascript:",
 )
+
+
+def dbg(msg):
+    if DEBUG_MODE:
+        print(f"   [DEBUG] {msg}", flush=True)
 
 
 def obter_ref_firebase(caminho=""):
@@ -242,12 +248,17 @@ def normalizar_chave_servidor(nome_srv, url=""):
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
+    fechadas = 0
     for p in list(context.pages):
         if p not in paginas_seguras:
             try:
+                u = (p.url or "")[:80]
                 p.close()
-            except Exception:
-                pass
+                fechadas += 1
+                dbg(f"Fechou aba extra/anúncio: {u}")
+            except Exception as e:
+                dbg(f"Falha ao fechar aba extra: {e}")
+    return fechadas
 
 
 def pagina_em_desafio_cloudflare(page):
@@ -266,11 +277,13 @@ def pagina_em_desafio_cloudflare(page):
         return False
 
 
-def aguardar_desafio_cloudflare(page, max_segundos=25):
+def aguardar_desafio_cloudflare(page, max_segundos=25, rotulo="página"):
     prazo = time.time() + max_segundos
     passo = 0
     while time.time() < prazo:
         if not pagina_em_desafio_cloudflare(page):
+            if passo > 0:
+                dbg(f"Desafio Cloudflare liberado em {rotulo} após {passo}s.")
             return False
         try:
             page.mouse.move(300 + (passo * 45) % 600, 220 + (passo * 35) % 300)
@@ -279,17 +292,21 @@ def aguardar_desafio_cloudflare(page, max_segundos=25):
         except Exception:
             pass
         passo += 1
+        if passo in (1, 5, 10, 15, 20):
+            dbg(f"Ainda em desafio Cloudflare em {rotulo} ({passo}s/{max_segundos}s) | title='{page.title()}'")
         page.wait_for_timeout(1000)
     return pagina_em_desafio_cloudflare(page)
 
 
 def limpar_clipboard(aba):
     try:
-        aba.evaluate(
-            "async () => { try { await navigator.clipboard.writeText(''); } catch(e) {} }"
+        ok = aba.evaluate(
+            "async () => { try { await navigator.clipboard.writeText(''); return true; } catch(e) { return false; } }"
         )
-    except Exception:
-        pass
+        if not ok:
+            dbg("Clipboard writeText retornou false (sem permissão/foco no headless?).")
+    except Exception as e:
+        dbg(f"Erro ao limpar clipboard: {e}")
 
 
 def tentar_ler_clipboard(aba):
@@ -300,27 +317,37 @@ def tentar_ler_clipboard(aba):
             )
             or ""
         ).strip()
-        if txt and not url_parece_anuncio_ou_invalida(txt):
-            return txt
-    except Exception:
-        pass
+        if not txt:
+            dbg("Clipboard veio vazio após clique.")
+            return ""
+        dbg(f"Clipboard leu: '{txt[:120]}'")
+        if url_parece_anuncio_ou_invalida(txt):
+            dbg(f"Conteúdo do clipboard filtrado como anúncio/inválido: '{txt[:120]}'")
+            return ""
+        return txt
+    except Exception as e:
+        dbg(f"Erro ao ler clipboard: {e}")
     return ""
 
 
 def preparar_banner_zeilink(aba):
     try:
-        aba.evaluate(
+        info = aba.evaluate(
             """() => {
+                let cbClicked = false;
+                let closedBanner = false;
                 const cb = document.querySelector('input[type="checkbox"]');
-                if (cb && !cb.checked) cb.click();
+                if (cb && !cb.checked) { cb.click(); cbClicked = true; }
                 const btns = Array.from(document.querySelectorAll('button'));
                 const fechar = btns.find(b => /fechar|close/i.test((b.innerText || '').trim()));
-                if (fechar) fechar.click();
+                if (fechar) { fechar.click(); closedBanner = true; }
+                return {cbClicked, closedBanner};
             }"""
         )
+        dbg(f"Banner ZeiLink: {info}")
         aba.wait_for_timeout(600)
-    except Exception:
-        pass
+    except Exception as e:
+        dbg(f"Erro ao preparar banner ZeiLink: {e}")
 
 
 def localizar_e_clicar_copiar(aba):
@@ -337,6 +364,7 @@ def localizar_e_clicar_copiar(aba):
         if loc.count() > 0:
             loc.scroll_into_view_if_needed(timeout=3000)
             loc.click(timeout=4000)
+            dbg(f"Clicou em copiar via seletor: {sel}")
             return True
 
     dl_ref = aba.locator(
@@ -347,23 +375,28 @@ def localizar_e_clicar_copiar(aba):
         if btn_vizinho.count() > 0:
             btn_vizinho.scroll_into_view_if_needed(timeout=3000)
             btn_vizinho.click(timeout=4000)
+            dbg("Clicou em copiar via preceding-sibling::button[1]")
             return True
 
         btn_pai = dl_ref.locator("xpath=../button[1]").first
         if btn_pai.count() > 0:
             btn_pai.scroll_into_view_if_needed(timeout=3000)
             btn_pai.click(timeout=4000)
+            dbg("Clicou em copiar via ../button[1]")
             return True
 
         box = dl_ref.bounding_box()
         if box and box.get("x", 0) > 25:
             aba.mouse.click(box["x"] - 22, box["y"] + box["height"] / 2)
+            dbg(f"Clicou em copiar por coordenada x={box['x'] - 22:.1f}, y={box['y'] + box['height'] / 2:.1f}")
             return True
 
+    dbg("Nenhum botão/ícone de copiar encontrado na página do ZeiLink.")
     return False
 
 
 def criar_navegador(p, headless=True):
+    dbg(f"Iniciando Chromium (headless={headless}, stealth={'sim' if stealth_sync else 'não'})")
     browser = p.chromium.launch(
         headless=headless,
         args=[
@@ -402,16 +435,17 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         aba = context.new_page()
         aba.set_default_timeout(30000)
 
+        dbg(f"Abrindo ZeiLink: {zeilink_url}")
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
-        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25)
+        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25, rotulo="ZeiLink")
         if bloqueado and esperar_manual_seg > 0:
-            print(f"⏳ Aguardando {esperar_manual_seg}s caso queira resolver o desafio na janela...")
+            print(f"⏳ Aguardando {esperar_manual_seg}s caso queira resolver o desafio na janela...", flush=True)
             aba.wait_for_timeout(esperar_manual_seg * 1000)
             bloqueado = pagina_em_desafio_cloudflare(aba)
 
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
-            print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.")
+            print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.", flush=True)
             return links_extraidos, meta_zeilink
 
         aba.wait_for_timeout(2500)
@@ -421,11 +455,12 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         texto_z = ""
         try:
             texto_z = aba.inner_text("body") or ""
-        except Exception:
-            texto_z = ""
+        except Exception as e:
+            dbg(f"Erro ao ler inner_text do ZeiLink: {e}")
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
+        dbg(f"Meta ZeiLink -> tamanho='{meta_zeilink['tamanho']}', versao='{meta_zeilink['versao']}'")
 
         nomes_servidores = aba.evaluate(
             """() => {
@@ -446,12 +481,14 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
             }"""
         ) or []
 
+        dbg(f"Servidores detectados no ZeiLink: {nomes_servidores}")
         if not nomes_servidores:
             nomes_servidores = [""]
 
         urls_ja_coletadas = set()
 
         for srv in nomes_servidores:
+            dbg(f"--- Processando opção de servidor: '{srv or 'PADRÃO'}' ---")
             if srv:
                 try:
                     btn_srv = aba.locator(
@@ -462,13 +499,17 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                         btn_srv.click(timeout=4500)
                         aba.wait_for_timeout(1300)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
-                except Exception:
-                    pass
+                        dbg(f"Selecionou servidor '{srv}'")
+                    else:
+                        dbg(f"Botão/aba do servidor '{srv}' não encontrado no locator.")
+                except Exception as e:
+                    dbg(f"Erro ao clicar no servidor '{srv}': {e}")
 
             url_servidor = ""
 
-            for _ in range(5):
+            for tentativa in range(1, 6):
                 if aba.url != zeilink_url:
+                    dbg(f"URL mudou para '{aba.url}', voltando para '{zeilink_url}' (tentativa {tentativa})")
                     try:
                         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
                         aba.wait_for_timeout(1800)
@@ -480,7 +521,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                             if btn_srv.count() > 0:
                                 btn_srv.click(timeout=4500)
                                 aba.wait_for_timeout(1100)
-                    except Exception:
+                    except Exception as e:
+                        dbg(f"Falha ao voltar pro ZeiLink: {e}")
                         break
 
                 fechar_abas_anuncio(context, paginas_seguras | {aba})
@@ -495,6 +537,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
                     if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
                         url_servidor = aba.url
+                        dbg(f"Capturou URL por redirecionamento da aba: {url_servidor}")
                         try:
                             aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
                             aba.wait_for_timeout(1500)
@@ -505,8 +548,12 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     clip_url = tentar_ler_clipboard(aba)
                     if clip_url and clip_url not in urls_ja_coletadas:
                         url_servidor = clip_url
+                        dbg(f"Capturou URL do clipboard na tentativa {tentativa}: {url_servidor}")
                         break
-                except Exception:
+                    elif clip_url and clip_url in urls_ja_coletadas:
+                        dbg(f"URL repetida já coletada ({clip_url}), tentando novamente ({tentativa}/5)...")
+                except Exception as e:
+                    dbg(f"Erro na tentativa {tentativa} de copiar '{srv}': {e}")
                     aba.wait_for_timeout(700)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
 
@@ -520,9 +567,12 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     while f"{chave_base}_{idx}" in links_extraidos:
                         idx += 1
                     links_extraidos[f"{chave_base}_{idx}"] = url_servidor
+                dbg(f"Salvo em links_extraidos['{chave_base}'] = {url_servidor}")
+            else:
+                dbg(f"Não conseguiu link válido para servidor '{srv or 'PADRÃO'}'.")
 
     except Exception as e:
-        print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}")
+        print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}", flush=True)
     finally:
         if aba is not None:
             try:
@@ -534,7 +584,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
 
 def extrair_dados_rexagames(url_alvo, headless=True):
-    print(f"🔎 Extraindo RexaGames: {url_alvo}")
+    print(f"🔎 Extraindo RexaGames: {url_alvo}", flush=True)
     id_jogo = gerar_id_jogo(url_alvo)
 
     resultado = {
@@ -554,10 +604,12 @@ def extrair_dados_rexagames(url_alvo, headless=True):
         paginas_seguras = {page}
 
         try:
+            dbg(f"Navegando para RexaGames: {url_alvo}")
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
-            aguardar_desafio_cloudflare(page, max_segundos=25)
+            aguardar_desafio_cloudflare(page, max_segundos=25, rotulo="RexaGames")
             page.wait_for_timeout(4000)
             fechar_abas_anuncio(context, paginas_seguras)
+            dbg(f"RexaGames carregou | URL atual: '{page.url}' | Title: '{page.title()}'")
 
             titulo_completo = ""
             try:
@@ -597,10 +649,15 @@ def extrair_dados_rexagames(url_alvo, headless=True):
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
             resultado["extra"] = extrair_extra(texto_corpo)
             resultado["foto"] = extrair_foto_pagina(page, url_alvo)
+            dbg(
+                f"Metadados RexaGames -> nome='{resultado['nome']}', versao='{resultado['versao']}', "
+                f"tamanho='{resultado['tamanho']}', extra='{resultado['extra']}', foto='{resultado['foto']}'"
+            )
 
             btn_dl_jogo = page.locator(
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
+            dbg(f"Botões/links 'Download' encontrados na página: {btn_dl_jogo.count()}")
             if btn_dl_jogo.count() > 0:
                 btn_dl_jogo.scroll_into_view_if_needed(timeout=4500)
                 btn_dl_jogo.click(timeout=6000)
@@ -632,10 +689,11 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                         modal_dl = todos_dl.nth(1)
 
                 if modal_dl.count() > 0:
+                    dbg("Clicando no segundo botão/modal de Download...")
                     try:
                         modal_dl.click(timeout=6000)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        dbg(f"Erro ao clicar no modal de Download: {e}")
 
                     prazo = time.time() + 15.0
                     while time.time() < prazo:
@@ -665,7 +723,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
             if zeilink_url:
                 resultado["zeilink"] = zeilink_url
-                print(f"🔗 ZeiLink encontrado: {zeilink_url}")
+                print(f"🔗 ZeiLink encontrado: {zeilink_url}", flush=True)
                 espera = 30 if not headless else 0
                 links_z, meta_z = extrair_links_e_dados_zeilink(
                     context, zeilink_url, paginas_seguras, esperar_manual_seg=espera
@@ -676,10 +734,10 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                 if not resultado["versao"] and meta_z.get("versao"):
                     resultado["versao"] = meta_z["versao"]
             else:
-                print("⚠️ ZeiLink não apareceu após os cliques no modal.")
+                print("⚠️ ZeiLink não apareceu após os cliques no modal.", flush=True)
 
         except Exception as e:
-            print(f"❌ Erro ao extrair '{url_alvo}': {e}")
+            print(f"❌ Erro ao extrair '{url_alvo}': {e}", flush=True)
 
         browser.close()
 
@@ -693,7 +751,7 @@ def salvar_jogo_firebase(dados_novos):
         for campo in ("nome", "versao", "extra", "tamanho", "foto", "zeilink")
     )
     if not dados_novos.get("links") and not tem_metadados:
-        print(f"⚠️ Nenhum dado ou link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
+        print(f"⚠️ Nenhum dado ou link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.", flush=True)
         return False
 
     try:
@@ -737,7 +795,8 @@ def salvar_jogo_firebase(dados_novos):
         )):
             print(
                 f"⏩ '{id_jogo}' sem alterações em links, versão ou extra "
-                f"({versao_final or 'sem versão'}). Ignorado."
+                f"({versao_final or 'sem versão'}). Ignorado.",
+                flush=True,
             )
             return True
 
@@ -778,20 +837,21 @@ def salvar_jogo_firebase(dados_novos):
             f"Tamanho: {payload['tamanho'] or '-'} | "
             f"Foto: {'sim' if payload['foto'] else 'não'} | "
             f"ZeiLink: {payload['zeilink'] or '-'} | "
-            f"Links: {len(payload['links'])}"
+            f"Links: {len(payload['links'])}",
+            flush=True,
         )
         if payload["links"]:
-            print("🔗 Links gravados:", json.dumps(payload["links"], indent=2, ensure_ascii=False))
+            print("🔗 Links gravados:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
         return True
     except Exception as e:
-        print(f"❌ Erro ao salvar no Firebase: {e}")
+        print(f"❌ Erro ao salvar no Firebase: {e}", flush=True)
         return False
 
 
 def resolver_pendentes_zeilink_local(headless=False):
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
-        print("⚠️ Nenhum jogo encontrado no Firebase.")
+        print("⚠️ Nenhum jogo encontrado no Firebase.", flush=True)
         return
 
     pendentes = []
@@ -804,24 +864,24 @@ def resolver_pendentes_zeilink_local(headless=False):
             pendentes.append((id_jogo, z_url))
 
     if not pendentes:
-        print("✅ Nenhum jogo com ZeiLink pendente de links no Firebase.")
+        print("✅ Nenhum jogo com ZeiLink pendente de links no Firebase.", flush=True)
         return
 
-    print(f"🖥️ {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.")
+    print(f"🖥️ {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.", flush=True)
     with sync_playwright() as p:
         browser, context, page = criar_navegador(p, headless=headless)
         paginas_seguras = {page}
 
         for id_jogo, z_url in pendentes:
-            print(f"\n🔗 Resolvendo ZeiLink local para '{id_jogo}': {z_url}")
+            print(f"\n🔗 Resolvendo ZeiLink local para '{id_jogo}': {z_url}", flush=True)
             links_z, _ = extrair_links_e_dados_zeilink(
                 context, z_url, paginas_seguras, esperar_manual_seg=35 if not headless else 0
             )
             if links_z:
                 obter_ref_firebase(id_jogo).child("links").set(links_z)
-                print(f"✅ Links salvos para '{id_jogo}':", json.dumps(links_z, indent=2, ensure_ascii=False))
+                print(f"✅ Links salvos para '{id_jogo}':", json.dumps(links_z, indent=2, ensure_ascii=False), flush=True)
             else:
-                print(f"⚠️ Ainda sem links para '{id_jogo}'.")
+                print(f"⚠️ Ainda sem links para '{id_jogo}'.", flush=True)
 
         browser.close()
 
@@ -839,16 +899,16 @@ def registrar_na_lista(url_alvo):
     if url_alvo not in existentes:
         with open(ARQUIVO_JOGOS, "a", encoding="utf-8") as f:
             f.write(url_alvo + "\n")
-        print(f"📝 Adicionado ao {ARQUIVO_JOGOS}: {url_alvo}")
+        print(f"📝 Adicionado ao {ARQUIVO_JOGOS}: {url_alvo}", flush=True)
 
 
 def processar_url(url_alvo, headless=True):
     url_limpa = (url_alvo or "").strip()
     if not url_limpa.startswith(("http://", "https://")):
-        print(f"⚠️ URL inválida ignorada: {url_alvo}")
+        print(f"⚠️ URL inválida ignorada: {url_alvo}", flush=True)
         return
 
-    print("\n==================================================")
+    print("\n==================================================", flush=True)
     dados = extrair_dados_rexagames(url_limpa, headless=headless)
     ok = salvar_jogo_firebase(dados)
     if ok:
@@ -877,8 +937,8 @@ if __name__ == "__main__":
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
             urls = [linha.strip() for linha in f if linha.strip() and not linha.strip().startswith("#")]
 
-        print(f"🤖 Modo automático iniciado. {len(urls)} jogo(s) no {ARQUIVO_JOGOS}.")
+        print(f"🤖 Modo automático iniciado. {len(urls)} jogo(s) no {ARQUIVO_JOGOS}.", flush=True)
         for u in urls:
             processar_url(u, headless=headless_exec)
     else:
-        print(f"⚠️ Nenhum '{ARQUIVO_JOGOS}' encontrado e nenhuma URL manual passada.")
+        print(f"⚠️ Nenhum '{ARQUIVO_JOGOS}' encontrado e nenhuma URL manual passada.", flush=True)
