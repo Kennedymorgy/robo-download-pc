@@ -197,33 +197,26 @@ def extrair_tamanho(texto_corpo):
 
 def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Extrai o extra do título entre parênteses ignorando apenas a versão
-    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
+    Extrai o extra exclusivamente do título entre parênteses, ignorando apenas a versão
+    (ex: 'Goat Simulator 3 Free Download (v1.3.0.0 + ALL DLCs + Online) - RexaGames'
+    -> 'ALL DLCs + Online'). Nunca pega requisitos como '4GB VRAM'.
     """
-    fontes = [titulo_completo or "", texto_corpo or ""]
-    for fonte in fontes:
-        if not fonte:
+    if not titulo_completo:
+        return ""
+    for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
+        limpo_par = " ".join(parentese.split()).strip()
+        if not limpo_par:
             continue
-        for parentese in re.findall(r"\(([^()]+)\)", fonte):
-            limpo_par = " ".join(parentese.split()).strip()
-            if not limpo_par:
-                continue
-            if "+" in limpo_par:
-                partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
-                partes_sem_ver = [
-                    p for p in partes
-                    if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
-                ]
-                if partes_sem_ver:
-                    return " + ".join(partes_sem_ver).strip()
-            elif not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
-                return limpo_par
-
-    for fonte in fontes:
-        m = re.search(r"\b(ALL\s+DLCs?(?:\s*\+\s*Online)?|Online(?:\s*\+\s*ALL\s+DLCs?)?)\b", fonte, flags=re.IGNORECASE)
-        if m:
-            return " ".join(m.group(1).split()).strip()
-
+        if "+" in limpo_par:
+            partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
+            partes_sem_ver = [
+                p for p in partes
+                if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
+            ]
+            if partes_sem_ver:
+                return " + ".join(partes_sem_ver).strip()
+        elif not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
+            return limpo_par
     return ""
 
 
@@ -1102,7 +1095,7 @@ def salvar_jogo_firebase(dados_novos):
 
         nome_final = dados_novos.get("nome") or atual.get("nome") or id_jogo.replace("-", " ").title()
         versao_final = dados_novos.get("versao") or atual.get("versao") or ""
-        extra_final = dados_novos.get("extra") or atual.get("extra") or ""
+        extra_final = dados_novos.get("extra") or ""
         tamanho_final = dados_novos.get("tamanho") or atual.get("tamanho") or ""
         foto_final = dados_novos.get("foto") or atual.get("foto") or ""
         zeilink_final = dados_novos.get("zeilink") or atual.get("zeilink") or ""
