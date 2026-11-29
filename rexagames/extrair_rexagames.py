@@ -30,7 +30,6 @@ DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
-# Perfil de ambiente PC real (timezone, idioma, resolução e geolocalização)
 PC_TIMEZONE = os.environ.get("PC_TIMEZONE") or "Africa/Maputo"
 PC_LOCALE = os.environ.get("PC_LOCALE") or "pt-MZ"
 PC_LAT = float(os.environ.get("PC_LAT") or "-25.9692")
@@ -189,10 +188,6 @@ def extrair_tamanho(texto_corpo):
 
 
 def extrair_extra(titulo_completo, texto_corpo=""):
-    """
-    Extrai o extra do título entre parênteses ignorando apenas a versão
-    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
-    """
     if not titulo_completo:
         return ""
     for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
@@ -290,7 +285,6 @@ def normalizar_chave_servidor(nome_srv, url=""):
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
-    """Fecha na hora qualquer aba/popup de anúncio aberta além das páginas seguras."""
     fechadas = 0
     for p in list(context.pages):
         if p not in paginas_seguras:
@@ -393,24 +387,32 @@ def tentar_ler_clipboard(aba):
     return ""
 
 
-def preparar_banner_zeilink(aba):
+def _preparar_banner_em_alvo(alvo, rotulo="page"):
     try:
-        info = aba.evaluate(
+        info = alvo.evaluate(
             """() => {
                 let cbClicked = false;
                 let closedBanner = false;
                 const cb = document.querySelector('input[type="checkbox"]');
                 if (cb && !cb.checked) { cb.click(); cbClicked = true; }
-                const btns = Array.from(document.querySelectorAll('button'));
-                const fechar = btns.find(b => /fechar|close/i.test((b.innerText || '').trim()));
+                const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                const fechar = btns.find(b => /fechar|close/i.test((b.innerText || b.textContent || '').trim()));
                 if (fechar) { fechar.click(); closedBanner = true; }
                 return {cbClicked, closedBanner};
             }"""
         )
-        dbg(f"Banner ZeiLink: {info}")
-        aba.wait_for_timeout(500)
-    except Exception as e:
-        dbg(f"Erro ao preparar banner ZeiLink: {e}")
+        if info and (info.get("cbClicked") or info.get("closedBanner")):
+            dbg(f"Banner ZeiLink [{rotulo}]: {info}")
+    except Exception:
+        pass
+
+
+def preparar_banner_zeilink(aba):
+    _preparar_banner_em_alvo(aba, "page")
+    for idx, fr in enumerate(aba.frames):
+        if fr != aba.main_frame:
+            _preparar_banner_em_alvo(fr, f"frame_{idx}")
+    aba.wait_for_timeout(500)
 
 
 def _ler_href_direto_em_alvo(alvo):
@@ -569,7 +571,6 @@ def _varrer_texto_por_links(corpo):
 
 
 def robo2_extrair_zeilink_http(zeilink_url):
-    """Robô 2: extração HTTP direta, redirects, scripts e payloads embutidos."""
     dbg(f"[Robô 2 - HTTP] Tentando extração direta em: {zeilink_url}")
     if not requests:
         dbg("[Robô 2 - HTTP] Módulo 'requests' não disponível.")
@@ -670,11 +671,28 @@ def _coletar_servidores_em_alvo(alvo):
         return []
 
 
+def _coletar_texto_e_links_frames(aba):
+    textos = []
+    links_diretos = {}
+    for idx, fr in enumerate([aba.main_frame] + [f for f in aba.frames if f != aba.main_frame]):
+        rot = "page" if idx == 0 else f"frame_{idx}"
+        try:
+            t = fr.inner_text("body") or ""
+            if t.strip():
+                textos.append(f"[{rot}] {t.strip()}")
+        except Exception:
+            pass
+        try:
+            html_fr = fr.content() or ""
+            ach = _varrer_texto_por_links(html_fr)
+            if ach:
+                links_diretos.update(ach)
+        except Exception:
+            pass
+    return "\n".join(textos), links_diretos
+
+
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
-    """
-    Robô 1 (Browser interativo com fechamento imediato de anúncios)
-    com fallback automático para Robô 2 (HTTP).
-    """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
     aba = None
@@ -712,19 +730,18 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 meta_zeilink["versao"] = meta_b2["versao"]
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(2500)
+        aba.wait_for_timeout(3500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         aba.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        aba.wait_for_timeout(900)
+        aba.wait_for_timeout(1200)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
-        texto_z = ""
-        try:
-            texto_z = aba.inner_text("body") or ""
-        except Exception as e:
-            dbg(f"Erro ao ler inner_text do ZeiLink: {e}")
+        texto_z, links_frames = _coletar_texto_e_links_frames(aba)
+        if links_frames:
+            links_extraidos.update(links_frames)
+            dbg(f"Links achados direto no HTML/frames do ZeiLink: {links_frames}")
 
         resumo_body = repr(" ".join((texto_z or "").split())[:220])
         dbg(f"Frames no ZeiLink: {len(aba.frames)} | Resumo body: {resumo_body}")
@@ -734,16 +751,17 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         dbg(f"Meta ZeiLink -> tamanho='{meta_zeilink['tamanho']}', versao='{meta_zeilink['versao']}'")
 
         nomes_servidores = _coletar_servidores_em_alvo(aba)
-        if not nomes_servidores:
-            for fr in aba.frames:
-                if fr != aba.main_frame:
-                    nomes_servidores.extend(_coletar_servidores_em_alvo(fr))
+        for fr in aba.frames:
+            if fr != aba.main_frame:
+                for s in _coletar_servidores_em_alvo(fr):
+                    if s.lower() not in {x.lower() for x in nomes_servidores}:
+                        nomes_servidores.append(s)
 
         dbg(f"Servidores detectados no ZeiLink: {nomes_servidores}")
         if not nomes_servidores:
             nomes_servidores = [""]
 
-        urls_ja_coletadas = set()
+        urls_ja_coletadas = set(links_extraidos.values())
 
         for srv in nomes_servidores:
             dbg(f"--- Processando opção de servidor: '{srv or 'PADRÃO'}' ---")
@@ -1145,7 +1163,6 @@ def salvar_jogo_firebase(dados_novos):
 
 
 def resolver_pendentes_zeilink_local(headless=False):
-    """Robô 3: resgata todos os jogos com ZeiLink pendente no Firebase em modo visível/local."""
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
         print("⚠️ Nenhum jogo encontrado no Firebase.", flush=True)
