@@ -694,7 +694,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         except Exception as e:
             dbg(f"Erro ao ler inner_text do ZeiLink: {e}")
 
-        dbg(f"Frames no ZeiLink: {len(aba.frames)} | Resumo body: {repr(re.sub(r'\\s+', ' ', texto_z)[:220])}")
+      resumo_body = repr(" ".join((texto_z or "").split())[:220])
+        dbg(f"Frames no ZeiLink: {len(aba.frames)} | Resumo body: {resumo_body}")
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
