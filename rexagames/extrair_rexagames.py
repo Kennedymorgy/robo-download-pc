@@ -3,7 +3,8 @@ import re
 import sys
 import json
 import time
-from urllib.parse import urlparse, urljoin
+import base64
+from urllib.parse import urlparse, urljoin, unquote
 import firebase_admin
 from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
@@ -183,19 +184,22 @@ def extrair_tamanho(texto_corpo):
 
 def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Pega exatamente o extra descrito no título entre parênteses (ex: 'ALL DLCs + Online'),
-    removendo apenas a versão (ex: 'v1.3.0.0').
+    Extrai o extra do título entre parênteses exatamente como aparece no site
+    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
     """
     if titulo_completo:
         for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
-            if "+" in parentese:
-                partes = [re.sub(r"\s+", " ", p).strip() for p in parentese.split("+") if p.strip()]
+            limpo_par = re.sub(r"\s+", " ", parentese).strip()
+            if "+" in limpo_par:
+                partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
                 partes_sem_ver = [
                     p for p in partes
                     if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
                 ]
                 if partes_sem_ver:
                     return " + ".join(partes_sem_ver).strip()
+            elif limpo_par and not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
+                return limpo_par
     return ""
 
 
@@ -444,11 +448,38 @@ def localizar_e_clicar_copiar(aba):
     return False
 
 
+def _varrer_texto_por_links(corpo):
+    achados = {}
+    if not corpo:
+        return achados
+
+    # Normaliza escapes comuns em JSON/JS/HTML
+    decodificado = corpo.replace("\\/", "/").replace("\\u002F", "/")
+    decodificado = unquote(decodificado)
+
+    # Tenta decodificar trechos base64 longos caso existam
+    for b64 in re.findall(r"[A-Za-z0-9+/=]{24,}", corpo):
+        try:
+            raw = base64.b64decode(b64 + "===").decode("utf-8", errors="ignore")
+            if "http" in raw:
+                decodificado += "\n" + raw
+        except Exception:
+            pass
+
+    for u in re.findall(r"https?://[^\s\"'<>\\)\]]+", decodificado):
+        limpa = u.rstrip("\\\"',;").strip()
+        if url_parece_anuncio_ou_invalida(limpa):
+            continue
+        low = limpa.lower()
+        if any(h in low for h in HOSTS_ARQUIVO_CONHECIDOS):
+            chave = normalizar_chave_servidor("", limpa)
+            if chave not in achados:
+                achados[chave] = limpa
+
+    return achados
+
+
 def bot2_extrair_zeilink_http(zeilink_url):
-    """
-    Bot auxiliar (fallback HTTP/HTML/JSON): tenta buscar o ZeiLink via requests
-    e varrer URLs de servidores de arquivo embutidas caso o navegador seja bloqueado.
-    """
     dbg(f"[Bot 2 - HTTP] Tentando extração direta em: {zeilink_url}")
     if not requests:
         dbg("[Bot 2 - HTTP] Módulo 'requests' não disponível.")
@@ -467,7 +498,8 @@ def bot2_extrair_zeilink_http(zeilink_url):
     }
 
     try:
-        resp = requests.get(zeilink_url, headers=headers, timeout=20, allow_redirects=True)
+        sess = requests.Session()
+        resp = sess.get(zeilink_url, headers=headers, timeout=20, allow_redirects=True)
         dbg(f"[Bot 2 - HTTP] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
 
         if resp.url and resp.url != zeilink_url and not url_parece_anuncio_ou_invalida(resp.url):
@@ -478,17 +510,35 @@ def bot2_extrair_zeilink_http(zeilink_url):
         meta["tamanho"] = extrair_tamanho(corpo)
         meta["versao"] = extrair_versao("", corpo)
 
-        # Varre URLs completas no HTML/JSON/scripts que batam com hosts conhecidos
-        for u in re.findall(r"https?://[^\s\"'<>\\)]+", corpo):
-            limpa = u.rstrip("\\").strip()
-            if url_parece_anuncio_ou_invalida(limpa):
-                continue
-            low = limpa.lower()
-            if any(h in low for h in HOSTS_ARQUIVO_CONHECIDOS):
-                chave = normalizar_chave_servidor("", limpa)
-                if chave not in links_achados:
-                    links_achados[chave] = limpa
-                    dbg(f"[Bot 2 - HTTP] Encontrou link {chave}: {limpa}")
+        links_achados.update(_varrer_texto_por_links(corpo))
+
+        # Procura scripts / rotas internas do ZeiLink para tentar consultar
+        scripts = re.findall(r"""src=["']([^"']+)["']""", corpo, flags=re.IGNORECASE)
+        rotas_internas = sorted(set(re.findall(r"""/api/[A-Za-z0-9_./-]+""", corpo)))
+        dbg(f"[Bot 2 - HTTP] Scripts={len(scripts)} | Rotas /api/*={rotas_internas[:8]}")
+
+        for rota in rotas_internas[:5]:
+            url_api = urljoin(resp.url or zeilink_url, rota)
+            try:
+                r_api = sess.get(url_api, headers=headers, timeout=12)
+                dbg(f"[Bot 2 - HTTP] API {rota} -> Status={r_api.status_code} | Bytes={len(r_api.text)}")
+                if r_api.status_code == 200 and r_api.text:
+                    links_achados.update(_varrer_texto_por_links(r_api.text))
+            except Exception as e_api:
+                dbg(f"[Bot 2 - HTTP] API {rota} erro: {e_api}")
+
+        if not links_achados and scripts:
+            for s_url in scripts[:5]:
+                full_s = urljoin(resp.url or zeilink_url, s_url)
+                if "zeilink.net" in full_s.lower() or full_s.startswith("/"):
+                    try:
+                        rs = sess.get(full_s, headers=headers, timeout=12)
+                        if rs.status_code == 200 and rs.text:
+                            links_achados.update(_varrer_texto_por_links(rs.text))
+                    except Exception:
+                        pass
+
+        dbg(f"[Bot 2 - HTTP] Total de links encontrados: {len(links_achados)}")
 
     except Exception as e:
         dbg(f"[Bot 2 - HTTP] Falhou: {e}")
@@ -547,7 +597,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
             print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.", flush=True)
-            # Aciona Bot 2 em paralelo/fallback quando o Bot 1 esbarra no desafio
             links_b2, meta_b2 = bot2_extrair_zeilink_http(zeilink_url)
             if links_b2:
                 links_extraidos.update(links_b2)
