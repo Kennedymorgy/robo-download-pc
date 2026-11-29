@@ -184,7 +184,7 @@ def extrair_tamanho(texto_corpo):
 
 def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Extrai o extra exatamente como aparece entre parênteses no título/H1 do site
+    Extrai o extra do título entre parênteses ignorando apenas a versão
     (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
     """
     if not titulo_completo:
@@ -561,10 +561,11 @@ def _varrer_texto_por_links(corpo):
     return achados
 
 
-def bot2_extrair_zeilink_http(zeilink_url):
-    dbg(f"[Bot 2 - HTTP] Tentando extração direta em: {zeilink_url}")
+def robo2_extrair_zeilink_http(zeilink_url):
+    """Robô 2: extração HTTP direta, redirects, scripts e payloads embutidos."""
+    dbg(f"[Robô 2 - HTTP] Tentando extração direta em: {zeilink_url}")
     if not requests:
-        dbg("[Bot 2 - HTTP] Módulo 'requests' não disponível.")
+        dbg("[Robô 2 - HTTP] Módulo 'requests' não disponível.")
         return {}, {"tamanho": "", "versao": ""}
 
     links_achados = {}
@@ -582,7 +583,7 @@ def bot2_extrair_zeilink_http(zeilink_url):
     try:
         sess = requests.Session()
         resp = sess.get(zeilink_url, headers=headers, timeout=20, allow_redirects=True)
-        dbg(f"[Bot 2 - HTTP] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
+        dbg(f"[Robô 2 - HTTP] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
 
         if resp.url and resp.url != zeilink_url and not url_parece_anuncio_ou_invalida(resp.url):
             chave = normalizar_chave_servidor("", resp.url)
@@ -593,10 +594,10 @@ def bot2_extrair_zeilink_http(zeilink_url):
         meta["versao"] = extrair_versao("", corpo)
 
         links_achados.update(_varrer_texto_por_links(corpo))
-        dbg(f"[Bot 2 - HTTP] Total de links encontrados: {len(links_achados)}")
+        dbg(f"[Robô 2 - HTTP] Total de links encontrados: {len(links_achados)}")
 
     except Exception as e:
-        dbg(f"[Bot 2 - HTTP] Falhou: {e}")
+        dbg(f"[Robô 2 - HTTP] Falhou: {e}")
 
     return links_achados, meta
 
@@ -657,6 +658,9 @@ def _coletar_servidores_em_alvo(alvo):
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
+    """
+    Robô 1 (Browser interativo) com fallback automático para Robô 2 (HTTP).
+    """
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
     aba = None
@@ -665,7 +669,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         aba = context.new_page()
         aba.set_default_timeout(30000)
 
-        dbg(f"[Bot 1 - Browser] Abrindo ZeiLink: {zeilink_url}")
+        dbg(f"[Robô 1 - Browser] Abrindo ZeiLink: {zeilink_url}")
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
         bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25, rotulo="ZeiLink")
         if bloqueado and esperar_manual_seg > 0:
@@ -676,7 +680,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
             print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.", flush=True)
-            links_b2, meta_b2 = bot2_extrair_zeilink_http(zeilink_url)
+            links_b2, meta_b2 = robo2_extrair_zeilink_http(zeilink_url)
             if links_b2:
                 links_extraidos.update(links_b2)
             if meta_b2.get("tamanho"):
@@ -811,7 +815,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 dbg(f"Não conseguiu link válido para servidor '{srv or 'PADRÃO'}'.")
 
         if not links_extraidos:
-            links_b2, _ = bot2_extrair_zeilink_http(zeilink_url)
+            links_b2, _ = robo2_extrair_zeilink_http(zeilink_url)
             if links_b2:
                 links_extraidos.update(links_b2)
 
@@ -1100,6 +1104,7 @@ def salvar_jogo_firebase(dados_novos):
 
 
 def resolver_pendentes_zeilink_local(headless=False):
+    """Robô 3: resgata todos os jogos com ZeiLink pendente no Firebase em modo visível/local."""
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
         print("⚠️ Nenhum jogo encontrado no Firebase.", flush=True)
@@ -1118,7 +1123,7 @@ def resolver_pendentes_zeilink_local(headless=False):
         print("✅ Nenhum jogo com ZeiLink pendente de links no Firebase.", flush=True)
         return
 
-    print(f"🖥️ {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.", flush=True)
+    print(f"🖥️ [Robô 3 - Resgate] {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.", flush=True)
     with sync_playwright() as p:
         browser, context, page = criar_navegador(p, headless=headless)
         paginas_seguras = {page}
