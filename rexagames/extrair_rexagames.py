@@ -59,6 +59,14 @@ DOMINIOS_IGNORADOS = (
     "javascript:",
 )
 
+DOMINIOS_NAO_FECHAR_COMO_ANUNCIO = (
+    "cloudflare.com",
+    "challenges.cloudflare.com",
+    "turnstile",
+    "zeilink.net",
+    "rexagames.com",
+)
+
 HOSTS_ARQUIVO_CONHECIDOS = (
     "filesyard",
     "datanodes",
@@ -288,11 +296,14 @@ def fechar_abas_anuncio(context, paginas_seguras):
     fechadas = 0
     for p in list(context.pages):
         if p not in paginas_seguras:
+            u_full = (p.url or "").strip()
+            u_low = u_full.lower()
+            if any(k in u_low for k in DOMINIOS_NAO_FECHAR_COMO_ANUNCIO):
+                continue
             try:
-                u = (p.url or "")[:90]
                 p.close()
                 fechadas += 1
-                dbg(f"Fechou anúncio na hora: {u}")
+                dbg(f"Fechou anúncio na hora: {u_full[:90]}")
             except Exception as e:
                 dbg(f"Falha ao fechar aba extra: {e}")
     return fechadas
@@ -1013,6 +1024,8 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                                 zeilink_url = u_nova
                                 break
                             if p_nova not in antes_paginas and u_nova and "zeilink.net" not in u_nova.lower():
+                                if any(k in u_nova.lower() for k in DOMINIOS_NAO_FECHAR_COMO_ANUNCIO):
+                                    continue
                                 dbg(f"Fechando anúncio aberto durante modal: {u_nova[:80]}")
                                 try:
                                     p_nova.close()
