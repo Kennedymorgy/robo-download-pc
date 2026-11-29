@@ -196,11 +196,6 @@ def extrair_tamanho(texto_corpo):
 
 
 def extrair_extra(titulo_completo, texto_corpo=""):
-    """
-    Extrai o extra exclusivamente do título entre parênteses, ignorando apenas a versão
-    (ex: 'Goat Simulator 3 Free Download (v1.3.0.0 + ALL DLCs + Online) - RexaGames'
-    -> 'ALL DLCs + Online'). Nunca pega requisitos como '4GB VRAM'.
-    """
     if not titulo_completo:
         return ""
     for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
@@ -587,7 +582,6 @@ def _varrer_texto_por_links(corpo):
 
 
 def robo2_extrair_zeilink_http(zeilink_url):
-    """Robô 2: extração HTTP direta, redirects, scripts e payloads embutidos."""
     dbg(f"[Robô 2 - HTTP] Tentando extração direta em: {zeilink_url}")
     if not requests:
         dbg("[Robô 2 - HTTP] Módulo 'requests' não disponível.")
@@ -1182,7 +1176,6 @@ def salvar_jogo_firebase(dados_novos):
 
 
 def resolver_pendentes_zeilink_local(headless=False):
-    """Robô 3: resgata todos os jogos com ZeiLink pendente no Firebase em modo visível/local."""
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
         print("⚠️ Nenhum jogo encontrado no Firebase.", flush=True)
