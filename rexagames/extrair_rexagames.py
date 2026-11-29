@@ -184,7 +184,7 @@ def extrair_tamanho(texto_corpo):
 
 def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Extrai o extra do título entre parênteses exatamente como aparece no site
+    Extrai exatamente o que está entre parênteses no título além da versão
     (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
     """
     if titulo_completo:
@@ -403,6 +403,41 @@ def preparar_banner_zeilink(aba):
         dbg(f"Erro ao preparar banner ZeiLink: {e}")
 
 
+def _ler_href_direto_em_alvo(alvo):
+    """Lê href direto de links/botões Descarregar/Download ou hosts conhecidos sem depender só do clique."""
+    try:
+        href = alvo.evaluate(
+            """() => {
+                const hosts = ['filesyard', 'datanodes', 'fileditch', 'vikingfile', 'datavaults', 'fileq', '1fichier', 'gofile', 'pixeldrain', 'buzzheavier', 'megadb', 'mediafire'];
+                for (const a of document.querySelectorAll('a[href]')) {
+                    const h = (a.getAttribute('href') || '').trim();
+                    const low = h.toLowerCase();
+                    if (h.startsWith('http') && hosts.some(x => low.includes(x))) {
+                        return h;
+                    }
+                }
+                const els = Array.from(document.querySelectorAll('a, button, [role="button"]')).reverse();
+                for (const el of els) {
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (/^(descarregar|download)$/i.test(t)) {
+                        const h = (el.getAttribute('href') || '').trim();
+                        if (h.startsWith('http')) return h;
+                        const aPai = el.closest('a[href]');
+                        if (aPai && (aPai.getAttribute('href') || '').startsWith('http')) {
+                            return aPai.getAttribute('href').trim();
+                        }
+                    }
+                }
+                return '';
+            }"""
+        ) or ""
+        if href and not url_parece_anuncio_ou_invalida(href):
+            return href
+    except Exception:
+        pass
+    return ""
+
+
 def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
     seletores = [
         "button[title*='copy' i]",
@@ -440,7 +475,7 @@ def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
                     const rect = el.getBoundingClientRect();
                     if (rect.width < 12 || rect.height < 12 || rect.width > 90 || rect.height > 70) return false;
                     const mesmaLinha = Math.abs((rect.top + rect.height / 2) - (dlRect.top + dlRect.height / 2)) < 45;
-                    const aEsquerda = rect.right <= dlRect.left + 10 && (dlRect.left - rect.right) < 140;
+                    const aEsquerda = rect.right <= dlRect.left + 10 && (dlRect.left - rect.right) < 150;
                     const tag = (el.tagName || '').toLowerCase();
                     const role = (el.getAttribute && el.getAttribute('role')) || '';
                     const ehClicavel = tag === 'button' || role === 'button' || tag === 'svg' || !!el.closest('button, [role="button"]');
@@ -451,9 +486,9 @@ def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
                 const alvoBtn = candidatos[0];
                 if (!alvoBtn) {
                     return {
-                        fallbackX: dlRect.left - 24,
+                        fallbackX: dlRect.left - 34,
                         fallbackY: dlRect.top + dlRect.height / 2,
-                        info: 'sem candidato à esquerda, usando offset do Download'
+                        info: 'sem candidato à esquerda, usando offset do Descarregar'
                     };
                 }
                 const btnEl = alvoBtn.closest('button, [role="button"]') || alvoBtn;
@@ -556,32 +591,6 @@ def bot2_extrair_zeilink_http(zeilink_url):
         meta["versao"] = extrair_versao("", corpo)
 
         links_achados.update(_varrer_texto_por_links(corpo))
-
-        scripts = re.findall(r"""src=["']([^"']+)["']""", corpo, flags=re.IGNORECASE)
-        rotas_internas = sorted(set(re.findall(r"""/api/[A-Za-z0-9_./-]+""", corpo)))
-        dbg(f"[Bot 2 - HTTP] Scripts={len(scripts)} | Rotas /api/*={rotas_internas[:8]}")
-
-        for rota in rotas_internas[:5]:
-            url_api = urljoin(resp.url or zeilink_url, rota)
-            try:
-                r_api = sess.get(url_api, headers=headers, timeout=12)
-                dbg(f"[Bot 2 - HTTP] API {rota} -> Status={r_api.status_code} | Bytes={len(r_api.text)}")
-                if r_api.status_code == 200 and r_api.text:
-                    links_achados.update(_varrer_texto_por_links(r_api.text))
-            except Exception as e_api:
-                dbg(f"[Bot 2 - HTTP] API {rota} erro: {e_api}")
-
-        if not links_achados and scripts:
-            for s_url in scripts[:5]:
-                full_s = urljoin(resp.url or zeilink_url, s_url)
-                if "zeilink.net" in full_s.lower() or full_s.startswith("/"):
-                    try:
-                        rs = sess.get(full_s, headers=headers, timeout=12)
-                        if rs.status_code == 200 and rs.text:
-                            links_achados.update(_varrer_texto_por_links(rs.text))
-                    except Exception:
-                        pass
-
         dbg(f"[Bot 2 - HTTP] Total de links encontrados: {len(links_achados)}")
 
     except Exception as e:
@@ -674,11 +683,11 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 meta_zeilink["versao"] = meta_b2["versao"]
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(3500)
+        aba.wait_for_timeout(3000)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
         aba.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        aba.wait_for_timeout(1200)
+        aba.wait_for_timeout(1000)
 
         texto_z = ""
         try:
@@ -715,65 +724,77 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     if btn_srv.count() > 0:
                         btn_srv.scroll_into_view_if_needed(timeout=3500)
                         btn_srv.click(timeout=4500)
-                        aba.wait_for_timeout(1300)
+                        aba.wait_for_timeout(1200)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
                         dbg(f"Selecionou servidor '{srv}'")
-                    else:
-                        dbg(f"Botão/aba do servidor '{srv}' não encontrado no locator.")
                 except Exception as e:
                     dbg(f"Erro ao clicar no servidor '{srv}': {e}")
 
             url_servidor = ""
 
-            for tentativa in range(1, 6):
-                if aba.url != zeilink_url:
-                    dbg(f"URL mudou para '{aba.url}', voltando para '{zeilink_url}' (tentativa {tentativa})")
-                    try:
-                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-                        aba.wait_for_timeout(1800)
-                        preparar_banner_zeilink(aba)
-                        if srv:
-                            btn_srv = aba.locator(
-                                f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
-                            ).first
-                            if btn_srv.count() > 0:
-                                btn_srv.click(timeout=4500)
-                                aba.wait_for_timeout(1100)
-                    except Exception as e:
-                        dbg(f"Falha ao voltar pro ZeiLink: {e}")
-                        break
+            # 1. Tenta ler href direto sem clique primeiro (fora e dentro dos frames)
+            href_dir = _ler_href_direto_em_alvo(aba)
+            if not href_dir:
+                for fr in aba.frames:
+                    if fr != aba.main_frame:
+                        href_dir = _ler_href_direto_em_alvo(fr)
+                        if href_dir:
+                            break
+            if href_dir and href_dir not in urls_ja_coletadas:
+                url_servidor = href_dir
+                dbg(f"Capturou href direto sem clique: {url_servidor}")
 
-                fechar_abas_anuncio(context, paginas_seguras | {aba})
-                limpar_clipboard(aba)
-
-                try:
-                    clicou = localizar_e_clicar_copiar(aba)
-                    if not clicou:
-                        break
-                    aba.wait_for_timeout(900)
-                    fechar_abas_anuncio(context, paginas_seguras | {aba})
-
-                    if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
-                        url_servidor = aba.url
-                        dbg(f"Capturou URL por redirecionamento da aba: {url_servidor}")
+            # 2. Se não veio direto, apela no clique de copiar + clipboard + redirecionamento
+            if not url_servidor:
+                for tentativa in range(1, 6):
+                    if aba.url != zeilink_url:
+                        dbg(f"URL mudou para '{aba.url}', voltando para '{zeilink_url}' (tentativa {tentativa})")
                         try:
                             aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-                            aba.wait_for_timeout(1500)
-                        except Exception:
-                            pass
-                        break
+                            aba.wait_for_timeout(1600)
+                            preparar_banner_zeilink(aba)
+                            if srv:
+                                btn_srv = aba.locator(
+                                    f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
+                                ).first
+                                if btn_srv.count() > 0:
+                                    btn_srv.click(timeout=4500)
+                                    aba.wait_for_timeout(1000)
+                        except Exception as e:
+                            dbg(f"Falha ao voltar pro ZeiLink: {e}")
+                            break
 
-                    clip_url = tentar_ler_clipboard(aba)
-                    if clip_url and clip_url not in urls_ja_coletadas:
-                        url_servidor = clip_url
-                        dbg(f"Capturou URL do clipboard na tentativa {tentativa}: {url_servidor}")
-                        break
-                    elif clip_url and clip_url in urls_ja_coletadas:
-                        dbg(f"URL repetida já coletada ({clip_url}), tentando novamente ({tentativa}/5)...")
-                except Exception as e:
-                    dbg(f"Erro na tentativa {tentativa} de copiar '{srv}': {e}")
-                    aba.wait_for_timeout(700)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
+                    limpar_clipboard(aba)
+
+                    try:
+                        clicou = localizar_e_clicar_copiar(aba)
+                        if not clicou:
+                            break
+                        aba.wait_for_timeout(800)
+                        fechar_abas_anuncio(context, paginas_seguras | {aba})
+
+                        if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
+                            url_servidor = aba.url
+                            dbg(f"Capturou URL por redirecionamento da aba: {url_servidor}")
+                            try:
+                                aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
+                                aba.wait_for_timeout(1400)
+                            except Exception:
+                                pass
+                            break
+
+                        clip_url = tentar_ler_clipboard(aba)
+                        if clip_url and clip_url not in urls_ja_coletadas:
+                            url_servidor = clip_url
+                            dbg(f"Capturou URL do clipboard na tentativa {tentativa}: {url_servidor}")
+                            break
+                        elif clip_url and clip_url in urls_ja_coletadas:
+                            dbg(f"URL repetida já coletada ({clip_url}), tentando novamente ({tentativa}/5)...")
+                    except Exception as e:
+                        dbg(f"Erro na tentativa {tentativa} de copiar '{srv}': {e}")
+                        aba.wait_for_timeout(600)
+                        fechar_abas_anuncio(context, paginas_seguras | {aba})
 
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
                 urls_ja_coletadas.add(url_servidor)
