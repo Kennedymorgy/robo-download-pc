@@ -266,7 +266,7 @@ def pagina_em_desafio_cloudflare(page):
         return False
 
 
-def aguardar_desafio_cloudflare(page, max_segundos=16):
+def aguardar_desafio_cloudflare(page, max_segundos=25):
     prazo = time.time() + max_segundos
     passo = 0
     while time.time() < prazo:
@@ -274,7 +274,7 @@ def aguardar_desafio_cloudflare(page, max_segundos=16):
             return False
         try:
             page.mouse.move(300 + (passo * 45) % 600, 220 + (passo * 35) % 300)
-            if passo % 4 == 3:
+            if passo % 5 == 4:
                 page.mouse.click(520, 320)
         except Exception:
             pass
@@ -318,15 +318,12 @@ def preparar_banner_zeilink(aba):
                 if (fechar) fechar.click();
             }"""
         )
-        aba.wait_for_timeout(400)
+        aba.wait_for_timeout(600)
     except Exception:
         pass
 
 
 def localizar_e_clicar_copiar(aba):
-    """
-    Clica no botão/ícone de copiar ao lado do botão Descarregar/Download.
-    """
     seletores = [
         "button[title*='copy' i]",
         "button[aria-label*='copy' i]",
@@ -338,8 +335,8 @@ def localizar_e_clicar_copiar(aba):
     for sel in seletores:
         loc = aba.locator(sel).first
         if loc.count() > 0:
-            loc.scroll_into_view_if_needed(timeout=2500)
-            loc.click(timeout=3500)
+            loc.scroll_into_view_if_needed(timeout=3000)
+            loc.click(timeout=4000)
             return True
 
     dl_ref = aba.locator(
@@ -348,17 +345,16 @@ def localizar_e_clicar_copiar(aba):
     if dl_ref.count() > 0:
         btn_vizinho = dl_ref.locator("xpath=preceding-sibling::button[1]").first
         if btn_vizinho.count() > 0:
-            btn_vizinho.scroll_into_view_if_needed(timeout=2500)
-            btn_vizinho.click(timeout=3500)
+            btn_vizinho.scroll_into_view_if_needed(timeout=3000)
+            btn_vizinho.click(timeout=4000)
             return True
 
         btn_pai = dl_ref.locator("xpath=../button[1]").first
         if btn_pai.count() > 0:
-            btn_pai.scroll_into_view_if_needed(timeout=2500)
-            btn_pai.click(timeout=3500)
+            btn_pai.scroll_into_view_if_needed(timeout=3000)
+            btn_pai.click(timeout=4000)
             return True
 
-        # Fallback por coordenada logo à esquerda do botão Descarregar/Download
         box = dl_ref.bounding_box()
         if box and box.get("x", 0) > 25:
             aba.mouse.click(box["x"] - 22, box["y"] + box["height"] / 2)
@@ -404,10 +400,10 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
     try:
         aba = context.new_page()
-        aba.set_default_timeout(25000)
+        aba.set_default_timeout(30000)
 
-        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=16)
+        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
+        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25)
         if bloqueado and esperar_manual_seg > 0:
             print(f"⏳ Aguardando {esperar_manual_seg}s caso queira resolver o desafio na janela...")
             aba.wait_for_timeout(esperar_manual_seg * 1000)
@@ -418,7 +414,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
             print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.")
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(2000)
+        aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
 
@@ -462,29 +458,28 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                         f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
                     ).first
                     if btn_srv.count() > 0:
-                        btn_srv.scroll_into_view_if_needed(timeout=3000)
-                        btn_srv.click(timeout=4000)
-                        aba.wait_for_timeout(1000)
+                        btn_srv.scroll_into_view_if_needed(timeout=3500)
+                        btn_srv.click(timeout=4500)
+                        aba.wait_for_timeout(1300)
                         fechar_abas_anuncio(context, paginas_seguras | {aba})
                 except Exception:
                     pass
 
             url_servidor = ""
 
-            # Tenta copiar até 4 vezes por opção: se abrir anúncio ou sair da página, volta e tenta de novo
-            for _ in range(4):
+            for _ in range(5):
                 if aba.url != zeilink_url:
                     try:
-                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                        aba.wait_for_timeout(1500)
+                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
+                        aba.wait_for_timeout(1800)
                         preparar_banner_zeilink(aba)
                         if srv:
                             btn_srv = aba.locator(
                                 f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
                             ).first
                             if btn_srv.count() > 0:
-                                btn_srv.click(timeout=4000)
-                                aba.wait_for_timeout(900)
+                                btn_srv.click(timeout=4500)
+                                aba.wait_for_timeout(1100)
                     except Exception:
                         break
 
@@ -495,14 +490,14 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                     clicou = localizar_e_clicar_copiar(aba)
                     if not clicou:
                         break
-                    aba.wait_for_timeout(600)
+                    aba.wait_for_timeout(900)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
 
                     if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
                         url_servidor = aba.url
                         try:
-                            aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                            aba.wait_for_timeout(1200)
+                            aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
+                            aba.wait_for_timeout(1500)
                         except Exception:
                             pass
                         break
@@ -512,7 +507,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                         url_servidor = clip_url
                         break
                 except Exception:
-                    aba.wait_for_timeout(500)
+                    aba.wait_for_timeout(700)
                     fechar_abas_anuncio(context, paginas_seguras | {aba})
 
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
@@ -546,7 +541,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
         "id": id_jogo,
         "url_origem": url_alvo,
         "zeilink": "",
-        "nome": id_jogo.replace("-", " ").title(),
+        "nome": "",
         "versao": "",
         "extra": "",
         "tamanho": "",
@@ -560,8 +555,8 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
         try:
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
-            aguardar_desafio_cloudflare(page, max_segundos=14)
-            page.wait_for_timeout(3000)
+            aguardar_desafio_cloudflare(page, max_segundos=25)
+            page.wait_for_timeout(4000)
             fechar_abas_anuncio(context, paginas_seguras)
 
             titulo_completo = ""
@@ -594,7 +589,10 @@ def extrair_dados_rexagames(url_alvo, headless=True):
             except Exception:
                 texto_corpo = ""
 
-            resultado["nome"] = limpar_nome_jogo(titulo_completo, id_jogo)
+            nome_limpo = limpar_nome_jogo(titulo_completo, id_jogo)
+            if nome_limpo.lower() != id_jogo.replace("-", " ").lower() or titulo_completo:
+                resultado["nome"] = nome_limpo
+
             resultado["versao"] = extrair_versao(titulo_completo, texto_corpo)
             resultado["tamanho"] = extrair_tamanho(texto_corpo)
             resultado["extra"] = extrair_extra(texto_corpo)
@@ -604,9 +602,9 @@ def extrair_dados_rexagames(url_alvo, headless=True):
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
             if btn_dl_jogo.count() > 0:
-                btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
-                btn_dl_jogo.click(timeout=5000)
-                page.wait_for_timeout(2500)
+                btn_dl_jogo.scroll_into_view_if_needed(timeout=4500)
+                btn_dl_jogo.click(timeout=6000)
+                page.wait_for_timeout(3500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
             zeilink_url = ""
@@ -635,13 +633,13 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
                 if modal_dl.count() > 0:
                     try:
-                        modal_dl.click(timeout=5000)
+                        modal_dl.click(timeout=6000)
                     except Exception:
                         pass
 
-                    prazo = time.time() + 10.0
+                    prazo = time.time() + 15.0
                     while time.time() < prazo:
-                        page.wait_for_timeout(700)
+                        page.wait_for_timeout(800)
                         for p_nova in list(context.pages):
                             if p_nova not in antes_paginas:
                                 u_nova = (p_nova.url or "").strip()
@@ -668,7 +666,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
             if zeilink_url:
                 resultado["zeilink"] = zeilink_url
                 print(f"🔗 ZeiLink encontrado: {zeilink_url}")
-                espera = 20 if not headless else 0
+                espera = 30 if not headless else 0
                 links_z, meta_z = extrair_links_e_dados_zeilink(
                     context, zeilink_url, paginas_seguras, esperar_manual_seg=espera
                 )
@@ -704,8 +702,13 @@ def salvar_jogo_firebase(dados_novos):
         if not isinstance(atual, dict):
             atual = {}
 
+        nome_final = dados_novos.get("nome") or atual.get("nome") or id_jogo.replace("-", " ").title()
+        versao_final = dados_novos.get("versao") or atual.get("versao") or ""
+        extra_final = dados_novos.get("extra") or atual.get("extra") or ""
+        tamanho_final = dados_novos.get("tamanho") or atual.get("tamanho") or ""
         foto_final = dados_novos.get("foto") or atual.get("foto") or ""
         zeilink_final = dados_novos.get("zeilink") or atual.get("zeilink") or ""
+
         links_finais = dict(dados_novos.get("links") or {})
         if not links_finais and isinstance(atual.get("links"), dict) and atual.get("links"):
             links_filtrados = {
@@ -716,10 +719,10 @@ def salvar_jogo_firebase(dados_novos):
                 links_finais = links_filtrados
 
         mudou_links = (atual.get("links") or {}) != links_finais
-        mudou_versao = (atual.get("versao") or "") != (dados_novos.get("versao") or "")
-        mudou_extra = (atual.get("extra") or "") != (dados_novos.get("extra") or "")
-        mudou_nome = (atual.get("nome") or "") != (dados_novos.get("nome") or "")
-        mudou_tamanho = (atual.get("tamanho") or "") != (dados_novos.get("tamanho") or "")
+        mudou_versao = (atual.get("versao") or "") != versao_final
+        mudou_extra = (atual.get("extra") or "") != extra_final
+        mudou_nome = (atual.get("nome") or "") != nome_final
+        mudou_tamanho = (atual.get("tamanho") or "") != tamanho_final
         mudou_foto = (atual.get("foto") or "") != foto_final
         mudou_zeilink = (atual.get("zeilink") or "") != zeilink_final
 
@@ -734,7 +737,7 @@ def salvar_jogo_firebase(dados_novos):
         )):
             print(
                 f"⏩ '{id_jogo}' sem alterações em links, versão ou extra "
-                f"({dados_novos.get('versao') or 'sem versão'}). Ignorado."
+                f"({versao_final or 'sem versão'}). Ignorado."
             )
             return True
 
@@ -756,10 +759,10 @@ def salvar_jogo_firebase(dados_novos):
 
         payload = {
             "id": id_jogo,
-            "nome": dados_novos["nome"],
-            "versao": dados_novos["versao"],
-            "extra": dados_novos["extra"],
-            "tamanho": dados_novos["tamanho"],
+            "nome": nome_final,
+            "versao": versao_final,
+            "extra": extra_final,
+            "tamanho": tamanho_final,
             "foto": foto_final,
             "zeilink": zeilink_final,
             "links": links_finais,
@@ -812,7 +815,7 @@ def resolver_pendentes_zeilink_local(headless=False):
         for id_jogo, z_url in pendentes:
             print(f"\n🔗 Resolvendo ZeiLink local para '{id_jogo}': {z_url}")
             links_z, _ = extrair_links_e_dados_zeilink(
-                context, z_url, paginas_seguras, esperar_manual_seg=25 if not headless else 0
+                context, z_url, paginas_seguras, esperar_manual_seg=35 if not headless else 0
             )
             if links_z:
                 obter_ref_firebase(id_jogo).child("links").set(links_z)
