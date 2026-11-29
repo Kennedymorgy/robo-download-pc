@@ -196,22 +196,34 @@ def extrair_tamanho(texto_corpo):
 
 
 def extrair_extra(titulo_completo, texto_corpo=""):
-    if not titulo_completo:
-        return ""
-    for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
-        limpo_par = " ".join(parentese.split()).strip()
-        if not limpo_par:
+    """
+    Extrai o extra do título entre parênteses ignorando apenas a versão
+    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
+    """
+    fontes = [titulo_completo or "", texto_corpo or ""]
+    for fonte in fontes:
+        if not fonte:
             continue
-        if "+" in limpo_par:
-            partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
-            partes_sem_ver = [
-                p for p in partes
-                if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
-            ]
-            if partes_sem_ver:
-                return " + ".join(partes_sem_ver).strip()
-        elif not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
-            return limpo_par
+        for parentese in re.findall(r"\(([^()]+)\)", fonte):
+            limpo_par = " ".join(parentese.split()).strip()
+            if not limpo_par:
+                continue
+            if "+" in limpo_par:
+                partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
+                partes_sem_ver = [
+                    p for p in partes
+                    if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
+                ]
+                if partes_sem_ver:
+                    return " + ".join(partes_sem_ver).strip()
+            elif not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
+                return limpo_par
+
+    for fonte in fontes:
+        m = re.search(r"\b(ALL\s+DLCs?(?:\s*\+\s*Online)?|Online(?:\s*\+\s*ALL\s+DLCs?)?)\b", fonte, flags=re.IGNORECASE)
+        if m:
+            return " ".join(m.group(1).split()).strip()
+
     return ""
 
 
@@ -582,6 +594,7 @@ def _varrer_texto_por_links(corpo):
 
 
 def robo2_extrair_zeilink_http(zeilink_url):
+    """Robô 2: extração HTTP direta, redirects, scripts e payloads embutidos."""
     dbg(f"[Robô 2 - HTTP] Tentando extração direta em: {zeilink_url}")
     if not requests:
         dbg("[Robô 2 - HTTP] Módulo 'requests' não disponível.")
@@ -1176,6 +1189,7 @@ def salvar_jogo_firebase(dados_novos):
 
 
 def resolver_pendentes_zeilink_local(headless=False):
+    """Robô 3: resgata todos os jogos com ZeiLink pendente no Firebase em modo visível/local."""
     todos = obter_ref_firebase().get() or {}
     if not isinstance(todos, dict):
         print("⚠️ Nenhum jogo encontrado no Firebase.", flush=True)
