@@ -403,48 +403,103 @@ def preparar_banner_zeilink(aba):
         dbg(f"Erro ao preparar banner ZeiLink: {e}")
 
 
-def localizar_e_clicar_copiar(aba):
+def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
+    """
+    Tenta achar e clicar no botão/ícone de copiar (fora ou dentro de um frame/container),
+    incluindo botões com SVG/ícone ao lado de Descarregar/Download ou atributos/títulos de copy.
+    """
     seletores = [
         "button[title*='copy' i]",
         "button[aria-label*='copy' i]",
         "button[title*='copiar' i]",
         "button[aria-label*='copiar' i]",
+        "[role='button'][title*='copy' i]",
+        "[role='button'][aria-label*='copy' i]",
+        "[role='button'][title*='copiar' i]",
+        "[role='button'][aria-label*='copiar' i]",
         "button:has-text('Copy')",
         "button:has-text('Copiar')",
     ]
     for sel in seletores:
-        loc = aba.locator(sel).first
+        loc = alvo.locator(sel).first
         if loc.count() > 0:
             loc.scroll_into_view_if_needed(timeout=3000)
             loc.click(timeout=4000)
-            dbg(f"Clicou em copiar via seletor: {sel}")
+            dbg(f"[{rotulo_alvo}] Clicou em copiar via seletor: {sel}")
             return True
 
-    dl_ref = aba.locator(
-        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
-    ).last
-    if dl_ref.count() > 0:
-        btn_vizinho = dl_ref.locator("xpath=preceding-sibling::button[1]").first
-        if btn_vizinho.count() > 0:
-            btn_vizinho.scroll_into_view_if_needed(timeout=3000)
-            btn_vizinho.click(timeout=4000)
-            dbg("Clicou em copiar via preceding-sibling::button[1]")
+    # Busca botão/ícone próximo a Descarregar/Download por JS (pega elementos clicáveis na mesma linha/card)
+    try:
+        coordenada = alvo.evaluate(
+            """() => {
+                const all = Array.from(document.querySelectorAll('a, button, [role="button"], div, span'));
+                const dl = all.reverse().find(el => {
+                    const t = (el.innerText || el.textContent || '').trim();
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && /^(descarregar|download)$/i.test(t);
+                });
+                if (!dl) return null;
+                const dlRect = dl.getBoundingClientRect();
+
+                // Procura elemento clicável (button, [role=button], svg/icon pai) à esquerda do botão Download na mesma linha
+                const candidatos = Array.from(document.querySelectorAll('button, [role="button"], svg, i, span, div')).filter(el => {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 12 || rect.height < 12 || rect.width > 90 || rect.height > 70) return false;
+                    const mesmaLinha = Math.abs((rect.top + rect.height / 2) - (dlRect.top + dlRect.height / 2)) < 45;
+                    const aEsquerda = rect.right <= dlRect.left + 10 && (dlRect.left - rect.right) < 140;
+                    const tag = (el.tagName || '').toLowerCase();
+                    const role = (el.getAttribute && el.getAttribute('role')) || '';
+                    const ehClicavel = tag === 'button' || role === 'button' || tag === 'svg' || !!el.closest('button, [role="button"]');
+                    return mesmaLinha && aEsquerda && ehClicavel;
+                });
+
+                candidatos.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+                const alvoBtn = candidatos[0];
+                if (!alvoBtn) {
+                    return {
+                        fallbackX: dlRect.left - 24,
+                        fallbackY: dlRect.top + dlRect.height / 2,
+                        info: 'sem candidato à esquerda, usando offset do Download'
+                    };
+                }
+                const btnEl = alvoBtn.closest('button, [role="button"]') || alvoBtn;
+                const r = btnEl.getBoundingClientRect();
+                return {
+                    x: r.left + r.width / 2,
+                    y: r.top + r.height / 2,
+                    tag: btnEl.tagName,
+                    cls: btnEl.className || '',
+                    title: btnEl.getAttribute('title') || '',
+                    aria: btnEl.getAttribute('aria-label') || ''
+                };
+            }"""
+        )
+        if coordenada:
+            x = coordenada.get("x") or coordenada.get("fallbackX")
+            y = coordenada.get("y") or coordenada.get("fallbackY")
+            if x and y and x > 10:
+                alvo.mouse.click(x, y)
+                dbg(f"[{rotulo_alvo}] Clicou em copiar em ({x:.1f}, {y:.1f}) | {coordenada}")
+                return True
+    except Exception as e:
+        dbg(f"[{rotulo_alvo}] Erro na busca JS do botão copiar: {e}")
+
+    return False
+
+
+def localizar_e_clicar_copiar(aba):
+    # 1. Tenta na página principal ("fora")
+    if _tentar_copiar_em_alvo(aba, "page"):
+        return True
+
+    # 2. Tenta dentro de todos os frames ("dentro" / iframes)
+    for idx, fr in enumerate(aba.frames):
+        if fr == aba.main_frame:
+            continue
+        if _tentar_copiar_em_alvo(fr, f"frame_{idx}"):
             return True
 
-        btn_pai = dl_ref.locator("xpath=../button[1]").first
-        if btn_pai.count() > 0:
-            btn_pai.scroll_into_view_if_needed(timeout=3000)
-            btn_pai.click(timeout=4000)
-            dbg("Clicou em copiar via ../button[1]")
-            return True
-
-        box = dl_ref.bounding_box()
-        if box and box.get("x", 0) > 25:
-            aba.mouse.click(box["x"] - 22, box["y"] + box["height"] / 2)
-            dbg(f"Clicou em copiar por coordenada x={box['x'] - 22:.1f}, y={box['y'] + box['height'] / 2:.1f}")
-            return True
-
-    dbg("Nenhum botão/ícone de copiar encontrado na página do ZeiLink.")
+    dbg("Nenhum botão/ícone de copiar encontrado fora ou dentro da página do ZeiLink.")
     return False
 
 
@@ -453,11 +508,9 @@ def _varrer_texto_por_links(corpo):
     if not corpo:
         return achados
 
-    # Normaliza escapes comuns em JSON/JS/HTML
     decodificado = corpo.replace("\\/", "/").replace("\\u002F", "/")
     decodificado = unquote(decodificado)
 
-    # Tenta decodificar trechos base64 longos caso existam
     for b64 in re.findall(r"[A-Za-z0-9+/=]{24,}", corpo):
         try:
             raw = base64.b64decode(b64 + "===").decode("utf-8", errors="ignore")
@@ -512,7 +565,6 @@ def bot2_extrair_zeilink_http(zeilink_url):
 
         links_achados.update(_varrer_texto_por_links(corpo))
 
-        # Procura scripts / rotas internas do ZeiLink para tentar consultar
         scripts = re.findall(r"""src=["']([^"']+)["']""", corpo, flags=re.IGNORECASE)
         rotas_internas = sorted(set(re.findall(r"""/api/[A-Za-z0-9_./-]+""", corpo)))
         dbg(f"[Bot 2 - HTTP] Scripts={len(scripts)} | Rotas /api/*={rotas_internas[:8]}")
@@ -577,6 +629,30 @@ def criar_navegador(p, headless=True):
     return browser, context, page
 
 
+def _coletar_servidores_em_alvo(alvo):
+    try:
+        return alvo.evaluate(
+            """() => {
+                const out = [];
+                const els = Array.from(document.querySelectorAll('button, [role="tab"], a, div, span'));
+                for (const el of els) {
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (!txt || txt.length > 35) continue;
+                    const m = txt.match(/^(filesyard|datanodes|fileditch|vikingfile|datavaults|fileq|1fichier|gofile|pixeldrain|buzzheavier|megadb)(?:\\s*\\d+)?$/i);
+                    if (m) {
+                        const limpo = m[1].trim();
+                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {
+                            out.push(limpo);
+                        }
+                    }
+                }
+                return out;
+            }"""
+        ) or []
+    except Exception:
+        return []
+
+
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
     links_extraidos = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
@@ -606,9 +682,11 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 meta_zeilink["versao"] = meta_b2["versao"]
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(2500)
+        aba.wait_for_timeout(3500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
+        aba.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        aba.wait_for_timeout(1200)
 
         texto_z = ""
         try:
@@ -616,28 +694,17 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         except Exception as e:
             dbg(f"Erro ao ler inner_text do ZeiLink: {e}")
 
+        dbg(f"Frames no ZeiLink: {len(aba.frames)} | Resumo body: {repr(re.sub(r'\\s+', ' ', texto_z)[:220])}")
+
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
         meta_zeilink["versao"] = extrair_versao("", texto_z)
         dbg(f"Meta ZeiLink -> tamanho='{meta_zeilink['tamanho']}', versao='{meta_zeilink['versao']}'")
 
-        nomes_servidores = aba.evaluate(
-            """() => {
-                const out = [];
-                const els = Array.from(document.querySelectorAll('button, [role="tab"], a, div, span'));
-                for (const el of els) {
-                    const txt = (el.innerText || el.textContent || '').trim();
-                    if (!txt || txt.length > 35) continue;
-                    const m = txt.match(/^(filesyard|datanodes|fileditch|vikingfile|datavaults|fileq|1fichier|gofile|pixeldrain|buzzheavier|megadb)(?:\\s*\\d+)?$/i);
-                    if (m) {
-                        const limpo = m[1].trim();
-                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {
-                            out.push(limpo);
-                        }
-                    }
-                }
-                return out;
-            }"""
-        ) or []
+        nomes_servidores = _coletar_servidores_em_alvo(aba)
+        if not nomes_servidores:
+            for fr in aba.frames:
+                if fr != aba.main_frame:
+                    nomes_servidores.extend(_coletar_servidores_em_alvo(fr))
 
         dbg(f"Servidores detectados no ZeiLink: {nomes_servidores}")
         if not nomes_servidores:
