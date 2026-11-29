@@ -41,6 +41,7 @@ DOMINIOS_IGNORADOS = (
     "zeilink.net",
     "realintelligence360.com",
     "cloudflare.com",
+    "cloudflareinsights.com",
     "challenges.cloudflare.com",
     "cloudflarecaptcha.com",
     "dnstest.dev",
@@ -197,10 +198,6 @@ def extrair_tamanho(texto_corpo):
 
 
 def extrair_extra(titulo_completo, texto_corpo=""):
-    """
-    Extrai o extra exclusivamente dos parênteses do título, ignorando apenas a versão
-    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
-    """
     if not titulo_completo:
         return ""
     for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
@@ -607,7 +604,6 @@ def _varrer_texto_por_links(corpo):
 
 
 def plano_b_extrair_zeilink_http(zeilink_url):
-    """Plano B: requisição HTTP direta, redirecionamentos e decodificação de payloads."""
     dbg(f"[Plano B - HTTP/Decode] Tentando em: {zeilink_url}")
     if not requests:
         dbg("[Plano B - HTTP/Decode] Módulo 'requests' indisponível.")
@@ -648,7 +644,6 @@ def plano_b_extrair_zeilink_http(zeilink_url):
 
 
 def plano_d_extrair_zeilink_worker(zeilink_url):
-    """Plano D: delega resolução externa ao Cloudflare Worker se CLOUDFLARE_WORKER_URL estiver ativo."""
     if not CLOUDFLARE_WORKER_URL or not requests:
         return {}, {"tamanho": "", "versao": ""}
 
@@ -759,7 +754,6 @@ def _coletar_texto_e_links_frames(aba):
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
-    """Executa Plano A (Browser), Plano C (Interceptação de Rede) e encadeia Planos B e D."""
     links_extraidos = {}
     links_rede_plano_c = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
@@ -768,7 +762,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
     def _on_response(resp):
         try:
             u = (resp.url or "").strip()
-            if not u or any(bad in u.lower() for bad in ("googlesyndication", "doubleclick", "google-analytics")):
+            if not u or any(bad in u.lower() for bad in DOMINIOS_IGNORADOS):
                 return
             if not url_parece_anuncio_ou_invalida(u):
                 mesclar_links(links_rede_plano_c, {normalizar_chave_servidor("", u): u})
@@ -1146,7 +1140,6 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
 
 def salvar_jogo_firebase(dados_novos):
-    """Plano E: grava metadados e links novos, mantendo links válidos anteriores se não houver novos."""
     id_jogo = dados_novos["id"]
     tem_metadados = any(
         bool(dados_novos.get(campo))
