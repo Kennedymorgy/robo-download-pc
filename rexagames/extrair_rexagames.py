@@ -9,6 +9,11 @@ from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
 
 try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
     from playwright_stealth import stealth_sync
 except ImportError:
     stealth_sync = None
@@ -46,6 +51,28 @@ DOMINIOS_IGNORADOS = (
     "store.steampowered.com",
     "cdn-cgi",
     "javascript:",
+)
+
+HOSTS_ARQUIVO_CONHECIDOS = (
+    "filesyard",
+    "datanodes",
+    "fileditch",
+    "vikingfile",
+    "datavaults",
+    "fileq",
+    "1fichier",
+    "gofile",
+    "pixeldrain",
+    "buzzheavier",
+    "megadb",
+    "mediafire",
+    "mega.nz",
+    "qiwi",
+    "akirabox",
+    "ranoz",
+    "bowfile",
+    "modsfire",
+    "uploadhaven",
 )
 
 
@@ -114,7 +141,6 @@ def extrair_campo_rotulado(texto_corpo, rotulos):
 
 
 def extrair_versao(titulo_completo, texto_corpo):
-    # Primeiro tenta pegar do título entre parênteses ex: (v1.3.0.0 + ALL DLCs + Online)
     if titulo_completo:
         for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
             m_p = re.search(r"\bv?\d+(?:\.\d+){0,4}\b", parentese, flags=re.IGNORECASE)
@@ -155,38 +181,22 @@ def extrair_tamanho(texto_corpo):
     return ""
 
 
-def extrair_extra(titulo_completo, texto_corpo):
+def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Extrai o 'extra' real do jogo (ex: 'ALL DLCs + Online', 'Multiplayer', 'Online Fix', 'DLCs'),
-    priorizando o que vem após a versão nos parênteses do título (ex: v1.3.0.0 + ALL DLCs + Online).
+    Pega exatamente o extra descrito no título entre parênteses (ex: 'ALL DLCs + Online'),
+    removendo apenas a versão (ex: 'v1.3.0.0').
     """
     if titulo_completo:
         for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
             if "+" in parentese:
-                partes = [p.strip() for p in parentese.split("+") if p.strip()]
-                # Remove a parte que é só versão (ex: v1.3.0.0)
+                partes = [re.sub(r"\s+", " ", p).strip() for p in parentese.split("+") if p.strip()]
                 partes_sem_ver = [
                     p for p in partes
                     if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
                 ]
                 if partes_sem_ver:
                     return " + ".join(partes_sem_ver).strip()
-
-    extras = []
-    for pat in (
-        r"All\s*DLCs?\s*\+\s*Online(?:\s*Fix)?",
-        r"All\s*DLCs?\s*\+\s*Multiplayer(?:\s*Fix)?",
-        r"Multiplayer(?:\s*Fix)?",
-        r"Online(?:\s*Fix)?",
-        r"All\s*DLCs?",
-        r"DLCs?",
-    ):
-        for achado in re.findall(pat, f"{titulo_completo or ''}\n{texto_corpo or ''}", flags=re.IGNORECASE):
-            limpo = re.sub(r"\s+", " ", achado).strip()
-            if limpo.lower() not in [x.lower() for x in extras]:
-                extras.append(limpo)
-
-    return " + ".join(extras).strip()
+    return ""
 
 
 def url_parece_anuncio_ou_invalida(url):
@@ -434,6 +444,58 @@ def localizar_e_clicar_copiar(aba):
     return False
 
 
+def bot2_extrair_zeilink_http(zeilink_url):
+    """
+    Bot auxiliar (fallback HTTP/HTML/JSON): tenta buscar o ZeiLink via requests
+    e varrer URLs de servidores de arquivo embutidas caso o navegador seja bloqueado.
+    """
+    dbg(f"[Bot 2 - HTTP] Tentando extração direta em: {zeilink_url}")
+    if not requests:
+        dbg("[Bot 2 - HTTP] Módulo 'requests' não disponível.")
+        return {}, {"tamanho": "", "versao": ""}
+
+    links_achados = {}
+    meta = {"tamanho": "", "versao": ""}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": "https://rexagames.com/",
+    }
+
+    try:
+        resp = requests.get(zeilink_url, headers=headers, timeout=20, allow_redirects=True)
+        dbg(f"[Bot 2 - HTTP] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
+
+        if resp.url and resp.url != zeilink_url and not url_parece_anuncio_ou_invalida(resp.url):
+            chave = normalizar_chave_servidor("", resp.url)
+            links_achados[chave] = resp.url
+
+        corpo = resp.text or ""
+        meta["tamanho"] = extrair_tamanho(corpo)
+        meta["versao"] = extrair_versao("", corpo)
+
+        # Varre URLs completas no HTML/JSON/scripts que batam com hosts conhecidos
+        for u in re.findall(r"https?://[^\s\"'<>\\)]+", corpo):
+            limpa = u.rstrip("\\").strip()
+            if url_parece_anuncio_ou_invalida(limpa):
+                continue
+            low = limpa.lower()
+            if any(h in low for h in HOSTS_ARQUIVO_CONHECIDOS):
+                chave = normalizar_chave_servidor("", limpa)
+                if chave not in links_achados:
+                    links_achados[chave] = limpa
+                    dbg(f"[Bot 2 - HTTP] Encontrou link {chave}: {limpa}")
+
+    except Exception as e:
+        dbg(f"[Bot 2 - HTTP] Falhou: {e}")
+
+    return links_achados, meta
+
+
 def criar_navegador(p, headless=True):
     dbg(f"Iniciando Chromium (headless={headless}, stealth={'sim' if stealth_sync else 'não'})")
     browser = p.chromium.launch(
@@ -474,7 +536,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         aba = context.new_page()
         aba.set_default_timeout(30000)
 
-        dbg(f"Abrindo ZeiLink: {zeilink_url}")
+        dbg(f"[Bot 1 - Browser] Abrindo ZeiLink: {zeilink_url}")
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
         bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=25, rotulo="ZeiLink")
         if bloqueado and esperar_manual_seg > 0:
@@ -485,6 +547,14 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
             print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.", flush=True)
+            # Aciona Bot 2 em paralelo/fallback quando o Bot 1 esbarra no desafio
+            links_b2, meta_b2 = bot2_extrair_zeilink_http(zeilink_url)
+            if links_b2:
+                links_extraidos.update(links_b2)
+            if meta_b2.get("tamanho"):
+                meta_zeilink["tamanho"] = meta_b2["tamanho"]
+            if meta_b2.get("versao"):
+                meta_zeilink["versao"] = meta_b2["versao"]
             return links_extraidos, meta_zeilink
 
         aba.wait_for_timeout(2500)
@@ -609,6 +679,11 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 dbg(f"Salvo em links_extraidos['{chave_base}'] = {url_servidor}")
             else:
                 dbg(f"Não conseguiu link válido para servidor '{srv or 'PADRÃO'}'.")
+
+        if not links_extraidos:
+            links_b2, _ = bot2_extrair_zeilink_http(zeilink_url)
+            if links_b2:
+                links_extraidos.update(links_b2)
 
     except Exception as e:
         print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}", flush=True)
