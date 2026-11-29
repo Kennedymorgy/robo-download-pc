@@ -24,6 +24,7 @@ FIREBASE_DB_URL = (
     or "https://k404repacks-pc-default-rtdb.firebaseio.com"
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
+CLOUDFLARE_WORKER_URL = (os.environ.get("CLOUDFLARE_WORKER_URL") or "").strip()
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
 HEADLESS_MODE = os.environ.get("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
@@ -196,6 +197,10 @@ def extrair_tamanho(texto_corpo):
 
 
 def extrair_extra(titulo_completo, texto_corpo=""):
+    """
+    Extrai o extra exclusivamente dos parênteses do título, ignorando apenas a versão
+    (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
+    """
     if not titulo_completo:
         return ""
     for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
@@ -290,6 +295,26 @@ def normalizar_chave_servidor(nome_srv, url=""):
             base = "mirror"
     chave = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
     return chave or "mirror"
+
+
+def mesclar_links(destino, novos):
+    if not isinstance(novos, dict):
+        return
+    urls_existentes = set(destino.values())
+    for k, v in novos.items():
+        if not v or url_parece_anuncio_ou_invalida(v):
+            continue
+        if v in urls_existentes:
+            continue
+        chave = normalizar_chave_servidor(k, v)
+        if chave not in destino:
+            destino[chave] = v
+        else:
+            idx = 2
+            while f"{chave}_{idx}" in destino:
+                idx += 1
+            destino[f"{chave}_{idx}"] = v
+        urls_existentes.add(v)
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
@@ -581,10 +606,11 @@ def _varrer_texto_por_links(corpo):
     return achados
 
 
-def robo2_extrair_zeilink_http(zeilink_url):
-    dbg(f"[Robô 2 - HTTP] Tentando extração direta em: {zeilink_url}")
+def plano_b_extrair_zeilink_http(zeilink_url):
+    """Plano B: requisição HTTP direta, redirecionamentos e decodificação de payloads."""
+    dbg(f"[Plano B - HTTP/Decode] Tentando em: {zeilink_url}")
     if not requests:
-        dbg("[Robô 2 - HTTP] Módulo 'requests' não disponível.")
+        dbg("[Plano B - HTTP/Decode] Módulo 'requests' indisponível.")
         return {}, {"tamanho": "", "versao": ""}
 
     links_achados = {}
@@ -603,21 +629,50 @@ def robo2_extrair_zeilink_http(zeilink_url):
     try:
         sess = requests.Session()
         resp = sess.get(zeilink_url, headers=headers, timeout=20, allow_redirects=True)
-        dbg(f"[Robô 2 - HTTP] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
+        dbg(f"[Plano B - HTTP/Decode] Status={resp.status_code} | URL final={resp.url} | Bytes={len(resp.text)}")
 
         if resp.url and resp.url != zeilink_url and not url_parece_anuncio_ou_invalida(resp.url):
-            chave = normalizar_chave_servidor("", resp.url)
-            links_achados[chave] = resp.url
+            mesclar_links(links_achados, {normalizar_chave_servidor("", resp.url): resp.url})
 
         corpo = resp.text or ""
         meta["tamanho"] = extrair_tamanho(corpo)
         meta["versao"] = extrair_versao("", corpo)
 
-        links_achados.update(_varrer_texto_por_links(corpo))
-        dbg(f"[Robô 2 - HTTP] Total de links encontrados: {len(links_achados)}")
+        mesclar_links(links_achados, _varrer_texto_por_links(corpo))
+        dbg(f"[Plano B - HTTP/Decode] Links encontrados: {len(links_achados)}")
 
     except Exception as e:
-        dbg(f"[Robô 2 - HTTP] Falhou: {e}")
+        dbg(f"[Plano B - HTTP/Decode] Falhou: {e}")
+
+    return links_achados, meta
+
+
+def plano_d_extrair_zeilink_worker(zeilink_url):
+    """Plano D: delega resolução externa ao Cloudflare Worker se CLOUDFLARE_WORKER_URL estiver ativo."""
+    if not CLOUDFLARE_WORKER_URL or not requests:
+        return {}, {"tamanho": "", "versao": ""}
+
+    dbg(f"[Plano D - Worker Relay] Consultando Worker para: {zeilink_url}")
+    links_achados = {}
+    meta = {"tamanho": "", "versao": ""}
+    try:
+        resp = requests.post(
+            CLOUDFLARE_WORKER_URL,
+            json={"url": zeilink_url},
+            headers={"Content-Type": "application/json"},
+            timeout=25,
+        )
+        if resp.status_code == 200:
+            dados = resp.json() if "application/json" in (resp.headers.get("Content-Type") or "") else {}
+            if isinstance(dados, dict):
+                if isinstance(dados.get("links"), dict):
+                    mesclar_links(links_achados, dados["links"])
+                meta["tamanho"] = (dados.get("tamanho") or "").strip()
+                meta["versao"] = (dados.get("versao") or "").strip()
+            mesclar_links(links_achados, _varrer_texto_por_links(resp.text or ""))
+        dbg(f"[Plano D - Worker Relay] Links encontrados: {len(links_achados)}")
+    except Exception as e:
+        dbg(f"[Plano D - Worker Relay] Falhou: {e}")
 
     return links_achados, meta
 
@@ -697,22 +752,40 @@ def _coletar_texto_e_links_frames(aba):
             html_fr = fr.content() or ""
             ach = _varrer_texto_por_links(html_fr)
             if ach:
-                links_diretos.update(ach)
+                mesclar_links(links_diretos, ach)
         except Exception:
             pass
     return "\n".join(textos), links_diretos
 
 
 def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar_manual_seg=0):
+    """Executa Plano A (Browser), Plano C (Interceptação de Rede) e encadeia Planos B e D."""
     links_extraidos = {}
+    links_rede_plano_c = {}
     meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
     aba = None
+
+    def _on_response(resp):
+        try:
+            u = (resp.url or "").strip()
+            if not u or any(bad in u.lower() for bad in ("googlesyndication", "doubleclick", "google-analytics")):
+                return
+            if not url_parece_anuncio_ou_invalida(u):
+                mesclar_links(links_rede_plano_c, {normalizar_chave_servidor("", u): u})
+            ct = (resp.headers.get("content-type") or "").lower()
+            if any(x in ct for x in ("json", "javascript", "text", "html")):
+                corpo_r = resp.text()
+                if corpo_r and len(corpo_r) < 250000:
+                    mesclar_links(links_rede_plano_c, _varrer_texto_por_links(corpo_r))
+        except Exception:
+            pass
 
     try:
         aba = context.new_page()
         aba.set_default_timeout(30000)
+        aba.on("response", _on_response)
 
-        dbg(f"[Robô 1 - Browser] Abrindo ZeiLink: {zeilink_url}")
+        dbg(f"[Plano A - Browser] Abrindo ZeiLink: {zeilink_url}")
         aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=60000)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
@@ -732,13 +805,13 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         if bloqueado:
             meta_zeilink["bloqueado_bot"] = True
             print("🛡️ ZeiLink bloqueou no desafio da Cloudflare.", flush=True)
-            links_b2, meta_b2 = robo2_extrair_zeilink_http(zeilink_url)
-            if links_b2:
-                links_extraidos.update(links_b2)
-            if meta_b2.get("tamanho"):
-                meta_zeilink["tamanho"] = meta_b2["tamanho"]
-            if meta_b2.get("versao"):
-                meta_zeilink["versao"] = meta_b2["versao"]
+            mesclar_links(links_extraidos, links_rede_plano_c)
+            links_b, meta_b = plano_b_extrair_zeilink_http(zeilink_url)
+            mesclar_links(links_extraidos, links_b)
+            links_d, meta_d = plano_d_extrair_zeilink_worker(zeilink_url)
+            mesclar_links(links_extraidos, links_d)
+            meta_zeilink["tamanho"] = meta_b.get("tamanho") or meta_d.get("tamanho") or ""
+            meta_zeilink["versao"] = meta_b.get("versao") or meta_d.get("versao") or ""
             return links_extraidos, meta_zeilink
 
         aba.wait_for_timeout(3500)
@@ -750,8 +823,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         fechar_abas_anuncio(context, paginas_seguras | {aba})
 
         texto_z, links_frames = _coletar_texto_e_links_frames(aba)
+        mesclar_links(links_extraidos, links_frames)
         if links_frames:
-            links_extraidos.update(links_frames)
             dbg(f"Links achados direto no HTML/frames do ZeiLink: {links_frames}")
 
         resumo_body = repr(" ".join((texto_z or "").split())[:220])
@@ -865,21 +938,22 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
                 urls_ja_coletadas.add(url_servidor)
                 chave_base = normalizar_chave_servidor(srv, url_servidor)
-                if chave_base not in links_extraidos:
-                    links_extraidos[chave_base] = url_servidor
-                else:
-                    idx = 2
-                    while f"{chave_base}_{idx}" in links_extraidos:
-                        idx += 1
-                    links_extraidos[f"{chave_base}_{idx}"] = url_servidor
+                mesclar_links(links_extraidos, {chave_base: url_servidor})
                 dbg(f"Salvo em links_extraidos['{chave_base}'] = {url_servidor}")
             else:
                 dbg(f"Não conseguiu link válido para servidor '{srv or 'PADRÃO'}'.")
 
+        if links_rede_plano_c:
+            dbg(f"[Plano C - Network] Mesclando {len(links_rede_plano_c)} link(s) capturado(s) na rede.")
+            mesclar_links(links_extraidos, links_rede_plano_c)
+
         if not links_extraidos:
-            links_b2, _ = robo2_extrair_zeilink_http(zeilink_url)
-            if links_b2:
-                links_extraidos.update(links_b2)
+            links_b, _ = plano_b_extrair_zeilink_http(zeilink_url)
+            mesclar_links(links_extraidos, links_b)
+
+        if not links_extraidos:
+            links_d, _ = plano_d_extrair_zeilink_worker(zeilink_url)
+            mesclar_links(links_extraidos, links_d)
 
     except Exception as e:
         print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}", flush=True)
@@ -1072,6 +1146,7 @@ def extrair_dados_rexagames(url_alvo, headless=True):
 
 
 def salvar_jogo_firebase(dados_novos):
+    """Plano E: grava metadados e links novos, mantendo links válidos anteriores se não houver novos."""
     id_jogo = dados_novos["id"]
     tem_metadados = any(
         bool(dados_novos.get(campo))
@@ -1102,6 +1177,7 @@ def salvar_jogo_firebase(dados_novos):
             }
             if links_filtrados:
                 links_finais = links_filtrados
+                dbg("[Plano E - Firebase Keep] Mantendo links diretos anteriores enquanto ZeiLink está bloqueado.")
 
         mudou_links = (atual.get("links") or {}) != links_finais
         mudou_versao = (atual.get("versao") or "") != versao_final
@@ -1194,7 +1270,7 @@ def resolver_pendentes_zeilink_local(headless=False):
         print("✅ Nenhum jogo com ZeiLink pendente de links no Firebase.", flush=True)
         return
 
-    print(f"🖥️ [Robô 3 - Resgate] {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.", flush=True)
+    print(f"🖥️ [Resgate] {len(pendentes)} jogo(s) pendente(s) de links no ZeiLink.", flush=True)
     with sync_playwright() as p:
         browser, context, page = criar_navegador(p, headless=headless)
         paginas_seguras = {page}
