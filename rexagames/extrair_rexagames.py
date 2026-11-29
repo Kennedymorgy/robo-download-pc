@@ -404,10 +404,6 @@ def preparar_banner_zeilink(aba):
 
 
 def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
-    """
-    Tenta achar e clicar no botão/ícone de copiar (fora ou dentro de um frame/container),
-    incluindo botões com SVG/ícone ao lado de Descarregar/Download ou atributos/títulos de copy.
-    """
     seletores = [
         "button[title*='copy' i]",
         "button[aria-label*='copy' i]",
@@ -428,7 +424,6 @@ def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
             dbg(f"[{rotulo_alvo}] Clicou em copiar via seletor: {sel}")
             return True
 
-    # Busca botão/ícone próximo a Descarregar/Download por JS (pega elementos clicáveis na mesma linha/card)
     try:
         coordenada = alvo.evaluate(
             """() => {
@@ -441,7 +436,6 @@ def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
                 if (!dl) return null;
                 const dlRect = dl.getBoundingClientRect();
 
-                // Procura elemento clicável (button, [role=button], svg/icon pai) à esquerda do botão Download na mesma linha
                 const candidatos = Array.from(document.querySelectorAll('button, [role="button"], svg, i, span, div')).filter(el => {
                     const rect = el.getBoundingClientRect();
                     if (rect.width < 12 || rect.height < 12 || rect.width > 90 || rect.height > 70) return false;
@@ -488,11 +482,9 @@ def _tentar_copiar_em_alvo(alvo, rotulo_alvo="page"):
 
 
 def localizar_e_clicar_copiar(aba):
-    # 1. Tenta na página principal ("fora")
     if _tentar_copiar_em_alvo(aba, "page"):
         return True
 
-    # 2. Tenta dentro de todos os frames ("dentro" / iframes)
     for idx, fr in enumerate(aba.frames):
         if fr == aba.main_frame:
             continue
@@ -694,7 +686,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         except Exception as e:
             dbg(f"Erro ao ler inner_text do ZeiLink: {e}")
 
-      resumo_body = repr(" ".join((texto_z or "").split())[:220])
+        resumo_body = repr(" ".join((texto_z or "").split())[:220])
         dbg(f"Frames no ZeiLink: {len(aba.frames)} | Resumo body: {resumo_body}")
 
         meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
