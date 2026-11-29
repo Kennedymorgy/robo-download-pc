@@ -184,22 +184,25 @@ def extrair_tamanho(texto_corpo):
 
 def extrair_extra(titulo_completo, texto_corpo=""):
     """
-    Extrai exatamente o que está entre parênteses no título além da versão
+    Extrai o extra exatamente como aparece entre parênteses no título/H1 do site
     (ex: '(v1.3.0.0 + ALL DLCs + Online)' -> 'ALL DLCs + Online').
     """
-    if titulo_completo:
-        for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
-            limpo_par = re.sub(r"\s+", " ", parentese).strip()
-            if "+" in limpo_par:
-                partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
-                partes_sem_ver = [
-                    p for p in partes
-                    if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
-                ]
-                if partes_sem_ver:
-                    return " + ".join(partes_sem_ver).strip()
-            elif limpo_par and not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
-                return limpo_par
+    if not titulo_completo:
+        return ""
+    for parentese in re.findall(r"\(([^()]+)\)", titulo_completo):
+        limpo_par = " ".join(parentese.split()).strip()
+        if not limpo_par:
+            continue
+        if "+" in limpo_par:
+            partes = [p.strip() for p in limpo_par.split("+") if p.strip()]
+            partes_sem_ver = [
+                p for p in partes
+                if not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", p, flags=re.IGNORECASE)
+            ]
+            if partes_sem_ver:
+                return " + ".join(partes_sem_ver).strip()
+        elif not re.fullmatch(r"v?\d+(?:\.\d+){0,4}", limpo_par, flags=re.IGNORECASE):
+            return limpo_par
     return ""
 
 
@@ -404,7 +407,6 @@ def preparar_banner_zeilink(aba):
 
 
 def _ler_href_direto_em_alvo(alvo):
-    """Lê href direto de links/botões Descarregar/Download ou hosts conhecidos sem depender só do clique."""
     try:
         href = alvo.evaluate(
             """() => {
@@ -732,7 +734,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
 
             url_servidor = ""
 
-            # 1. Tenta ler href direto sem clique primeiro (fora e dentro dos frames)
             href_dir = _ler_href_direto_em_alvo(aba)
             if not href_dir:
                 for fr in aba.frames:
@@ -744,7 +745,6 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
                 url_servidor = href_dir
                 dbg(f"Capturou href direto sem clique: {url_servidor}")
 
-            # 2. Se não veio direto, apela no clique de copiar + clipboard + redirecionamento
             if not url_servidor:
                 for tentativa in range(1, 6):
                     if aba.url != zeilink_url:
@@ -1013,7 +1013,7 @@ def salvar_jogo_firebase(dados_novos):
 
         nome_final = dados_novos.get("nome") or atual.get("nome") or id_jogo.replace("-", " ").title()
         versao_final = dados_novos.get("versao") or atual.get("versao") or ""
-        extra_final = dados_novos.get("extra") or ""
+        extra_final = dados_novos.get("extra") or atual.get("extra") or ""
         tamanho_final = dados_novos.get("tamanho") or atual.get("tamanho") or ""
         foto_final = dados_novos.get("foto") or atual.get("foto") or ""
         zeilink_final = dados_novos.get("zeilink") or atual.get("zeilink") or ""
