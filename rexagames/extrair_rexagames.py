@@ -732,6 +732,23 @@ def _coletar_servidores_em_alvo(alvo):
         return []
 
 
+def aguardar_servidores_zeilink(aba, context, paginas_seguras, max_segundos=12):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras | {aba})
+        preparar_banner_zeilink(aba)
+        servs = _coletar_servidores_em_alvo(aba)
+        for fr in aba.frames:
+            if fr != aba.main_frame:
+                for s in _coletar_servidores_em_alvo(fr):
+                    if s.lower() not in {x.lower() for x in servs}:
+                        servs.append(s)
+        if servs:
+            return servs
+        aba.wait_for_timeout(1000)
+    return []
+
+
 def _coletar_texto_e_links_frames(aba):
     textos = []
     links_diretos = {}
@@ -808,10 +825,9 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
             meta_zeilink["versao"] = meta_b.get("versao") or meta_d.get("versao") or ""
             return links_extraidos, meta_zeilink
 
-        aba.wait_for_timeout(3500)
+        aba.wait_for_timeout(2500)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
         preparar_banner_zeilink(aba)
-        fechar_abas_anuncio(context, paginas_seguras | {aba})
         aba.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         aba.wait_for_timeout(1200)
         fechar_abas_anuncio(context, paginas_seguras | {aba})
@@ -828,13 +844,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras, esperar
         meta_zeilink["versao"] = extrair_versao("", texto_z)
         dbg(f"Meta ZeiLink -> tamanho='{meta_zeilink['tamanho']}', versao='{meta_zeilink['versao']}'")
 
-        nomes_servidores = _coletar_servidores_em_alvo(aba)
-        for fr in aba.frames:
-            if fr != aba.main_frame:
-                for s in _coletar_servidores_em_alvo(fr):
-                    if s.lower() not in {x.lower() for x in nomes_servidores}:
-                        nomes_servidores.append(s)
-
+        nomes_servidores = aguardar_servidores_zeilink(aba, context, paginas_seguras, max_segundos=10)
         dbg(f"Servidores detectados no ZeiLink: {nomes_servidores}")
         if not nomes_servidores:
             nomes_servidores = [""]
