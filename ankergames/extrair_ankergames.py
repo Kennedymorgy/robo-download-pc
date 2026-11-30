@@ -202,17 +202,16 @@ def url_invalida_ou_anuncio(url):
 
 
 def e_link_direto_final(url):
-    """Aceita apenas links diretos reais (dlproxy / mirrors de arquivo), nunca /download/ intermediário."""
+    """Aceita apenas links diretos reais (dlproxy / mirrors / hosts externos de arquivo), nunca /download/ intermediário."""
     u = (url or "").strip()
     if url_invalida_ou_anuncio(u):
         return False
     low = u.lower()
-    if "ankergames.net/download/" in low:
+    if "ankergames.net" in low:
         return False
-    return any(
-        k in low
-        for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
-    )
+    if any(k in low for k in ("dlproxy", "tunnel", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")):
+        return True
+    return False
 
 
 def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
@@ -599,7 +598,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
-                if ("ankergames.net" in u or "dlproxy" in u or pos_clique_copiar[0]) and resp.status in (
+                if ("/download/" in (page.url or "") or "ankergames.net" in u or pos_clique_copiar[0]) and resp.status in (
                     200,
                     201,
                     302,
@@ -621,20 +620,20 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                             full_dl = urljoin(url_alvo, m.replace("\\/", "/"))
                             if full_dl not in urls_download_rota:
                                 urls_download_rota.append(full_dl)
-                        for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", corpo_resp):
+                        for m in re.findall(r"https?://[^\"'\\\s<>]+", corpo_resp):
                             limpo_dl = m.replace("\\/", "/").strip()
                             if e_link_direto_final(limpo_dl) and limpo_dl not in urls_capturadas:
-                                dbg(f"[{perfil}] URL dlproxy encontrada na resposta: {limpo_dl}")
+                                dbg(f"[{perfil}] URL externa encontrada na resposta: {limpo_dl[:140]}")
                                 urls_capturadas.append(limpo_dl)
                     except Exception:
                         pass
 
                 for cand in (u, loc):
                     if cand and e_link_direto_final(cand) and cand not in urls_capturadas:
-                        if "attachment" in cd or "dlproxy" in cand.lower() or "octet-stream" in ct or any(
+                        if "attachment" in cd or "dlproxy" in cand.lower() or "tunnel" in cand.lower() or "octet-stream" in ct or any(
                             ext in cand.lower() for ext in (".zip", ".rar", ".7z", ".iso", "token=")
                         ):
-                            dbg(f"[{perfil}] Resposta/Redirect direto detectado: {cand}")
+                            dbg(f"[{perfil}] Resposta/Redirect direto detectado: {cand[:140]}")
                             urls_capturadas.append(cand)
             except Exception:
                 pass
