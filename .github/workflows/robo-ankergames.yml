@@ -2,7 +2,6 @@ name: Robo AnkerGames
 
 on:
   schedule:
-    # Roda 2 vezes por dia (06:00 e 18:00 UTC) verificando e renovando links se mudarem
     - cron: "0 6,18 * * *"
   workflow_dispatch:
     inputs:
@@ -14,6 +13,15 @@ on:
         options:
           - novo
           - atualizar
+      perfil:
+        description: "Robô/perfil: ambos (desktop + mobile), desktop ou mobile"
+        required: true
+        default: "ambos"
+        type: choice
+        options:
+          - ambos
+          - desktop
+          - mobile
       url_jogo:
         description: "URL de um jogo do AnkerGames (deixe vazio para usar ankergames/jogos.txt ou todos)"
         required: false
@@ -45,12 +53,13 @@ jobs:
         env:
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
           FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
           FORCE_UPDATE: ${{ inputs.force }}
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            python ankergames/extrair_ankergames.py --atualizar
+            python ankergames/extrair_ankergames.py --atualizar --perfil=ambos
           elif [ -n "${{ inputs.url_jogo }}" ]; then
-            python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}" --modo=${{ inputs.acao }}
+            python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}" --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }}
           else
-            python ankergames/extrair_ankergames.py --modo=${{ inputs.acao }}
+            python ankergames/extrair_ankergames.py --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }}
           fi
