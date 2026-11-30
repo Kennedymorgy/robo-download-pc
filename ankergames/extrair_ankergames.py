@@ -121,14 +121,12 @@ def limpar_overlays_bloqueadores(page):
     try:
         page.evaluate(
             """() => {
-                // Fecha/oculta backdrops abertos de modal que interceptam cliques fora do diálogo
                 document.querySelectorAll('[x-show="downloadOpen"]').forEach(el => {
                     const style = window.getComputedStyle(el);
                     if (style.position === 'fixed' && !el.querySelector('[role="dialog"]')) {
                         el.style.pointerEvents = 'none';
                     }
                 });
-                // Remove overlays transparentes gigantes que não sejam role="dialog"
                 document.querySelectorAll('div, section').forEach(el => {
                     if (el.getAttribute('role') === 'dialog' || el.closest('[role="dialog"]')) return;
                     const st = window.getComputedStyle(el);
@@ -181,6 +179,25 @@ def clique_seguro(locator, page, context, paginas_seguras, timeout=7000):
                 return False
 
 
+def modal_download_visivel(page):
+    try:
+        if page.get_by_role("dialog").filter(has_text="Link para baixar").count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if page.get_by_role("dialog").filter(has_text="Direct").count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if page.get_by_text("Link para baixar", exact=False).count() > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def buscar_links_na_pagina(page):
     encontrados = []
     try:
@@ -201,7 +218,22 @@ def buscar_links_na_pagina(page):
         )
         for c in candidatos or []:
             if not url_invalida_ou_anuncio(c):
-                if any(h in c.lower() for h in ("datanodes", "gofile", "pixeldrain", "buzzheavier", "mediafire", ".zip", ".rar", ".7z", ".iso", "/d/", "download")):
+                if any(
+                    h in c.lower()
+                    for h in (
+                        "datanodes",
+                        "gofile",
+                        "pixeldrain",
+                        "buzzheavier",
+                        "mediafire",
+                        ".zip",
+                        ".rar",
+                        ".7z",
+                        ".iso",
+                        "/d/",
+                        "download",
+                    )
+                ):
                     if c not in encontrados:
                         encontrados.append(c)
     except Exception as e:
@@ -278,7 +310,11 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 cd = (resp.headers.get("content-disposition") or "").lower()
                 ct = (resp.headers.get("content-type") or "").lower()
                 if not url_invalida_ou_anuncio(u):
-                    if "attachment" in cd or any(ext in u.lower() for ext in (".zip", ".rar", ".7z", ".iso")) or "octet-stream" in ct:
+                    if (
+                        "attachment" in cd
+                        or any(ext in u.lower() for ext in (".zip", ".rar", ".7z", ".iso"))
+                        or "octet-stream" in ct
+                    ):
                         if u not in urls_capturadas:
                             dbg(f"Resposta de arquivo detectada: {u}")
                             urls_capturadas.append(u)
@@ -321,8 +357,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 page.wait_for_timeout(1200)
                 fechar_abas_anuncio(context, paginas_seguras)
 
-                modal = page.locator("[role='dialog']:visible, text=Link para baixar").first
-                if modal.count() == 0:
+                if not modal_download_visivel(page):
                     page.wait_for_timeout(800)
                     fechar_abas_anuncio(context, paginas_seguras)
                     clique_seguro(btn_dl_jogo, page, context, paginas_seguras)
@@ -330,18 +365,15 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                     fechar_abas_anuncio(context, paginas_seguras)
 
             # 2) Dentro do modal "Link para baixar", clicar no Download do Direct
-            btn_direct = page.locator(
-                "[role='dialog']:visible button:has-text('Download'), "
-                "[role='dialog']:visible a:has-text('Download'), "
-                ".modal:visible button:has-text('Download'), "
-                ".modal:visible a:has-text('Download')"
-            )
-            if btn_direct.count() == 0 and btn_dl_jogo.count() > 1:
-                btn_direct = btn_dl_jogo.nth(1)
-
-            if btn_direct.count() > 0:
+            dialog_dl = page.get_by_role("dialog").locator("button:has-text('Download'), a:has-text('Download')")
+            if dialog_dl.count() > 0:
                 dbg("Clicando em Download no modal (Direct)...")
-                clique_seguro(btn_direct, page, context, paginas_seguras)
+                clique_seguro(dialog_dl, page, context, paginas_seguras)
+                page.wait_for_timeout(1500)
+                fechar_abas_anuncio(context, paginas_seguras)
+            elif btn_dl_jogo.count() > 1:
+                dbg("Clicando no segundo botão Download...")
+                clique_seguro(btn_dl_jogo.nth(1), page, context, paginas_seguras)
                 page.wait_for_timeout(1500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
@@ -406,7 +438,6 @@ def salvar_firebase(dados, modo="novo"):
     links_antigos = atual.get("links") if isinstance(atual.get("links"), dict) else {}
 
     if modo == "atualizar":
-        # Em modo 'atualizar', só renova se já existir e o link ou versão tiver mudado
         if not atual:
             print(f"⏩ '{id_jogo}' não está cadastrado ainda (modo atualizar ignora novos).", flush=True)
             return True
@@ -446,7 +477,6 @@ def salvar_firebase(dados, modo="novo"):
         )
         return True
 
-    # Modo 'novo' (ou cadastro/forçado)
     links_finais = links_novos if links_novos else links_antigos
     payload = {
         "id": id_jogo,
