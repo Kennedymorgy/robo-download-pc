@@ -3,18 +3,27 @@ import re
 import sys
 import json
 import time
+import random
 from urllib.parse import urlparse, urljoin
 import firebase_admin
 from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
+
+try:
+    from playwright_stealth import stealth_sync
+except ImportError:
+    stealth_sync = None
 
 FIREBASE_DB_URL = (
     os.environ.get("FIREBASE_DB_URL")
     or "https://k404repacks-pc-default-rtdb.firebaseio.com"
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
+FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
+HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
+DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
-PERFIL_USER_DATA = os.path.join(PASTA_BASE, ".chrome_perfil_ankergames")
+ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "ankergames.net",
@@ -32,7 +41,74 @@ DOMINIOS_IGNORADOS = (
     "store.steampowered.com",
     "cdn-cgi",
     "challenges.cloudflare.com",
+    "javascript:",
 )
+
+
+def dbg(msg):
+    if DEBUG_MODE:
+        print(f"   [DEBUG] {msg}", flush=True)
+
+
+def parsear_proxy_unico(valor_bruto):
+    bruto = (valor_bruto or "").strip()
+    if not bruto:
+        return None
+
+    if "://" in bruto:
+        parsed = urlparse(bruto)
+        host = parsed.hostname
+        port = parsed.port
+        scheme = parsed.scheme or "http"
+        if not host or not port:
+            return None
+        cfg = {"server": f"{scheme}://{host}:{port}"}
+        if parsed.username:
+            cfg["username"] = parsed.username
+        if parsed.password:
+            cfg["password"] = parsed.password
+        return cfg
+
+    partes = bruto.split(":")
+    if len(partes) == 4:
+        host, port, user, password = partes
+        return {
+            "server": f"http://{host.strip()}:{port.strip()}",
+            "username": user.strip(),
+            "password": password.strip(),
+        }
+    if len(partes) == 2:
+        host, port = partes
+        return {"server": f"http://{host.strip()}:{port.strip()}"}
+
+    return None
+
+
+def listar_proxies():
+    raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
+    configs = []
+    if raw_env:
+        for linha in re.split(r"[\r\n,]+", raw_env):
+            cfg = parsear_proxy_unico(linha.strip())
+            if cfg and cfg not in configs:
+                configs.append(cfg)
+    return configs
+
+
+PROXIES_DISPONIVEIS = listar_proxies()
+
+
+def obter_ref_firebase(caminho=""):
+    if not FIREBASE_CREDENTIALS_JSON:
+        raise RuntimeError("FIREBASE_CREDENTIALS_JSON não configurado.")
+
+    if not firebase_admin._apps:
+        info = json.loads(FIREBASE_CREDENTIALS_JSON)
+        cred = credentials.Certificate(info)
+        firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DB_URL})
+
+    destino = f"jogos/{caminho.strip('/')}" if caminho else "jogos"
+    return db.reference(destino)
 
 
 def gerar_id_jogo(url_origem):
@@ -56,354 +132,678 @@ def limpar_nome_jogo(titulo_raw, id_jogo):
 
 def extrair_versao(texto):
     m = re.search(r"\b[Vv]\s*\d+(?:\.\d+){0,4}\b", texto or "")
-    return re.sub(r"\s+", "", m.group(0)) if m else ""
+    if m:
+        return re.sub(r"\s+", "", m.group(0))
+    return ""
 
 
 def extrair_tamanho(texto):
     m = re.search(r"\b([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))\b", texto or "", flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", m.group(1)).replace(",", ".").strip() if m else ""
+    if m:
+        return re.sub(r"\s+", " ", m.group(1)).replace(",", ".").strip()
+    return ""
 
 
-def url_valida_download(url):
+def url_invalida_ou_anuncio(url):
     if not url or not url.startswith(("http://", "https://", "magnet:")):
-        return False
+        return True
     u = url.lower().strip()
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
+        return True
+    if any(k in u for k in ("utm_source=", "click_id=", "popup", "adblock")):
+        return True
+    return False
+
+
+def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
+    fechou = False
+    for p in list(context.pages):
+        if p not in paginas_seguras:
+            u = (p.url or "").strip().lower()
+            if not u or "ankergames.net" not in u:
+                try:
+                    p.close()
+                    fechou = True
+                    dbg(f"[{perfil}] Fechou aba externa: {u[:90]}")
+                except Exception:
+                    pass
+    return fechou
+
+
+def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https://ankergames.net/"):
+    base_headers = {
+        "Accept-Language": "pt-PT,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": url_referencia,
+    }
+    if perfil == "mobile":
+        return browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Linux; Android 14; SM-A256E) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/130.0.0.0 Mobile Safari/537.36"
+            ),
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2.625,
+            is_mobile=True,
+            has_touch=True,
+            locale="pt-PT",
+            timezone_id="Africa/Maputo",
+            extra_http_headers=base_headers,
+            accept_downloads=True,
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+
+    return browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (X11; Linux x86_64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/130.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1366, "height": 768},
+        locale="pt-PT",
+        timezone_id="Africa/Maputo",
+        extra_http_headers=base_headers,
+        accept_downloads=True,
+        permissions=["clipboard-read", "clipboard-write"],
+    )
+
+
+def aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
+        try:
+            titulo = (page.title() or "").lower()
+            corpo = (page.inner_text("body") or "").lower()
+            bloqueado = (
+                "just a moment" in titulo
+                or "um momento" in titulo
+                or "verificando..." in corpo
+                or "conclua a verificação rápida" in corpo
+            )
+            if not bloqueado:
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(800)
+    return False
+
+
+def simular_leitura_humana(page, perfil):
+    try:
+        page.mouse.move(
+            random.randint(180, 650) if perfil == "desktop" else random.randint(80, 280),
+            random.randint(180, 500),
+            steps=12,
+        )
+        page.mouse.wheel(0, random.randint(180, 420))
+        page.wait_for_timeout(random.randint(500, 950))
+    except Exception:
+        pass
+
+
+def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", rotulo="elemento"):
+    if locator.count() == 0:
+        dbg(f"[{perfil}] Elemento '{rotulo}' não encontrado.")
         return False
-    return any(k in u for k in ("dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=", "download"))
+
+    alvo = locator.first
+    try:
+        alvo.scroll_into_view_if_needed(timeout=5000)
+        page.wait_for_timeout(random.randint(250, 500))
+    except Exception:
+        pass
+
+    box = alvo.bounding_box()
+    if not box:
+        try:
+            alvo.evaluate("el => el.click()")
+            page.wait_for_timeout(800)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
+            return True
+        except Exception as e:
+            dbg(f"[{perfil}] Falha ao acionar '{rotulo}': {e}")
+            return False
+
+    cx = box["x"] + box["width"] / 2.0 + random.uniform(-2.0, 2.0)
+    cy = box["y"] + box["height"] / 2.0 + random.uniform(-2.0, 2.0)
+    dbg(f"[{perfil}] Interagindo em ({cx:.1f}, {cy:.1f}) em '{rotulo}'...")
+
+    if perfil == "mobile":
+        try:
+            page.touchscreen.tap(cx, cy)
+        except Exception:
+            page.mouse.click(cx, cy)
+    else:
+        page.mouse.move(cx, cy, steps=12)
+        page.wait_for_timeout(random.randint(150, 280))
+        page.mouse.click(cx, cy)
+
+    page.wait_for_timeout(900)
+
+    if fechar_abas_anuncio(context, paginas_seguras, perfil):
+        dbg(f"[{perfil}] Anúncio fechado após ação em '{rotulo}'; repetindo...")
+        page.bring_to_front()
+        page.wait_for_timeout(450)
+        box2 = alvo.bounding_box() or box
+        cx2 = box2["x"] + box2["width"] / 2.0
+        cy2 = box2["y"] + box2["height"] / 2.0
+        if perfil == "mobile":
+            try:
+                page.touchscreen.tap(cx2, cy2)
+            except Exception:
+                page.mouse.click(cx2, cy2)
+        else:
+            page.mouse.move(cx2, cy2, steps=12)
+            page.wait_for_timeout(150)
+            page.mouse.click(cx2, cy2)
+        page.wait_for_timeout(900)
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
+
+    return True
 
 
-def obter_ref_firebase(id_jogo):
-    if not FIREBASE_CREDENTIALS_JSON:
-        raise RuntimeError("Defina a variável de ambiente FIREBASE_CREDENTIALS_JSON antes de salvar.")
-    if not firebase_admin._apps:
-        info = json.loads(FIREBASE_CREDENTIALS_JSON)
-        cred = credentials.Certificate(info)
-        firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DB_URL})
-    return db.reference(f"jogos/{id_jogo}")
+def modal_download_visivel(page):
+    try:
+        if page.get_by_role("dialog").filter(has_text="Direct").count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if page.get_by_text("Link para baixar", exact=False).count() > 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
-def capturar_e_salvar(url_alvo, esperar_segundos=90):
+def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=18):
+    prazo = time.time() + timeout_s
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
+        if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
+def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=30):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
+        try:
+            corpo = (page.inner_text("body") or "").lower()
+            tem_copiar = page.locator("button, a, [role='button']").filter(
+                has_text=re.compile(r"copiar link|copy link", re.I)
+            ).count() > 0
+            if tem_copiar or ("ready!" in corpo and "verificando..." not in corpo):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(700)
+    return False
+
+
+def buscar_links_na_pagina(page):
+    encontrados = []
+    try:
+        candidatos = page.evaluate(
+            """() => {
+                const out = [];
+                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link]').forEach(el => {
+                    for (const attr of ['href', 'value', 'data-url', 'data-href', 'data-link']) {
+                        const v = el.getAttribute(attr);
+                        if (v && v.startsWith('http')) out.push(v.trim());
+                    }
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (txt.startsWith('http')) out.push(txt);
+                });
+                const html = document.documentElement.innerHTML || '';
+                const matches = html.match(/https?:\\/\\/[^"'\\s<>\\\\]+/g) || [];
+                for (const m of matches) out.push(m);
+                return out;
+            }"""
+        )
+        for c in candidatos or []:
+            c_limpo = c.replace("&amp;", "&").strip()
+            if not url_invalida_ou_anuncio(c_limpo):
+                if any(
+                    k in c_limpo.lower()
+                    for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
+                ):
+                    if c_limpo not in encontrados:
+                        encontrados.append(c_limpo)
+    except Exception as e:
+        dbg(f"Erro ao extrair links do DOM: {e}")
+    return encontrados
+
+
+def ler_clipboard(page):
+    for _ in range(4):
+        try:
+            txt = (
+                page.evaluate(
+                    "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
+                )
+                or ""
+            ).strip()
+            if txt and not url_invalida_ou_anuncio(txt):
+                return txt
+        except Exception:
+            pass
+        page.wait_for_timeout(250)
+    return ""
+
+
+def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
     id_jogo = gerar_id_jogo(url_alvo)
-    capturados = []
     dados = {
         "id": id_jogo,
+        "url_origem": url_alvo,
         "nome": id_jogo.replace("-", " ").title(),
         "versao": "",
+        "extra": "",
         "tamanho": "",
         "foto": "",
         "links": {},
-        "url_origem": url_alvo,
-        "fonte": "ankergames",
     }
 
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=PERFIL_USER_DATA,
-            channel="chrome",
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
+    urls_capturadas = []
+    urls_download_rota = []
+    pos_clique_modal = [False]
+    bloqueio_cf = [False]
 
-        def _on_response(resp):
-            u = (resp.url or "").strip()
-            loc = (resp.headers.get("location") or "").strip()
-            for cand in (u, loc):
-                if url_valida_download(cand) and "/game/" not in cand.lower() and cand not in capturados:
-                    capturados.append(cand)
-                    print(f"🎯 Link detectado na rede: {cand}", flush=True)
-            try:
-                if "ankergames.net" in u and resp.status in (200, 201, 302):
-                    txt = resp.text() or ""
-                    for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", txt):
-                        limpo = m.replace("\\/", "/").strip()
-                        if url_valida_download(limpo) and limpo not in capturados:
-                            capturados.append(limpo)
-                            print(f"🎯 Link dlproxy no corpo: {limpo}", flush=True)
-            except Exception:
-                pass
+    with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1366,768",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            dbg(f"[{perfil}] Proxy ativo: {proxy_cfg.get('server')} (auth={bool(proxy_cfg.get('username'))})")
+
+        dbg(f"[{perfil}] Iniciando navegador (headless={headless})...")
+        browser = p.chromium.launch(**launch_kwargs)
+        context = criar_contexto_ankergames(browser, perfil=perfil, url_referencia=url_alvo)
+        page = context.new_page()
+        if stealth_sync:
+            stealth_sync(page)
+
+        paginas_seguras = {page}
 
         def _on_download(dl):
             u = (dl.url or "").strip()
-            if url_valida_download(u) and u not in capturados:
-                capturados.append(u)
-                print(f"🎯 Evento de download capturado: {u}", flush=True)
+            dbg(f"[{perfil}] Evento de download detectado: {u}")
+            if u and not url_invalida_ou_anuncio(u) and u not in urls_capturadas:
+                urls_capturadas.append(u)
             try:
                 dl.cancel()
             except Exception:
                 pass
 
-        page.on("response", _on_response)
-        page.on("download", _on_download)
-
-        print(f"🌐 Abrindo no Chrome: {url_alvo}", flush=True)
-        page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
-
-        limite = time.time() + esperar_segundos
-        while time.time() < limite:
+        def _on_request(req):
             try:
-                for pg in list(context.pages):
-                    if pg != page and "ankergames.net" not in (pg.url or "").lower():
-                        pg.close()
-                titulo = (page.title() or "").lower()
-                if "just a moment" not in titulo and "um momento" not in titulo:
-                    h1 = page.locator("h1").first
-                    if h1.count() > 0:
-                        dados["nome"] = limpar_nome_jogo(h1.inner_text(), id_jogo)
-                    corpo = page.inner_text("body") or ""
-                    dados["versao"] = extrair_versao(dados["nome"] + "\n" + corpo)
-                    dados["tamanho"] = extrair_tamanho(corpo)
-                    og = page.locator('meta[property="og:image"]').first
-                    if og.count() > 0 and og.get_attribute("content"):
-                        dados["foto"] = urljoin(url_alvo, og.get_attribute("content").strip())
-
-                    btn_dl = page.locator("button:has-text('Download'), a:has-text('Download')").first
-                    if btn_dl.count() > 0 and page.get_by_role("dialog").count() == 0:
-                        btn_dl.click()
-                        page.wait_for_timeout(800)
-
-                    dialog = page.get_by_role("dialog")
-                    if dialog.count() > 0:
-                        btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I)).first
-                        if btn_direct.count() > 0:
-                            btn_direct.click()
-                            page.wait_for_timeout(1200)
+                u = (req.url or "").strip()
+                if pos_clique_modal[0] and "ankergames.net" in u:
+                    dbg(f"[{perfil}] REQ pós-modal: {req.method} {u[:120]}")
+                if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
+                    dbg(f"[{perfil}] Rota /download/ detectada: {u}")
+                    urls_download_rota.append(u)
+                if not url_invalida_ou_anuncio(u):
+                    if any(k in u.lower() for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso")):
+                        if u not in urls_capturadas:
+                            dbg(f"[{perfil}] Requisição de arquivo detectada: {u}")
+                            urls_capturadas.append(u)
             except Exception:
                 pass
 
-            if capturados:
-                break
-            page.wait_for_timeout(1000)
+        def _on_response(resp):
+            try:
+                u = (resp.url or "").strip()
+                loc = (resp.headers.get("location") or "").strip()
+                cd = (resp.headers.get("content-disposition") or "").lower()
+                ct = (resp.headers.get("content-type") or "").lower()
 
-        context.close()
+                if pos_clique_modal[0] and "ankergames.net" in u:
+                    dbg(f"[{perfil}] RESP pós-modal: {resp.status} {u[:120]} loc={loc[:80]}")
 
-    if not capturados:
-        print("⚠️ Nenhum link capturado dentro do tempo limite.", flush=True)
-        return
+                if "/download/" in loc and loc not in urls_download_rota:
+                    urls_download_rota.append(urljoin(url_alvo, loc))
 
-    dados["links"]["direct"] = capturados[0]
-    for idx, link_extra in enumerate(capturados[1:], start=2):
-        dados["links"][f"mirror_{idx}"] = link_extra
+                if "ankergames.net" in u and resp.status in (200, 201, 302, 403, 407, 419, 422, 429):
+                    try:
+                        corpo_resp = resp.text() or ""
+                        if "just a moment" in corpo_resp.lower() and resp.status == 403:
+                            bloqueio_cf[0] = True
+                            dbg(f"[{perfil}] Desafio Cloudflare (403 Just a moment...) em {u}")
+                        elif resp.status in (403, 407) or "generate-download-url" in u:
+                            dbg(f"[{perfil}] Corpo ({resp.status}) de {u}: {corpo_resp[:220]}")
+                        for m in re.findall(
+                            r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
+                            corpo_resp,
+                        ):
+                            full_dl = urljoin(url_alvo, m.replace("\\/", "/"))
+                            if full_dl not in urls_download_rota:
+                                dbg(f"[{perfil}] URL /download/ encontrada na resposta: {full_dl}")
+                                urls_download_rota.append(full_dl)
+                        for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", corpo_resp):
+                            limpo_dl = m.replace("\\/", "/").strip()
+                            if not url_invalida_ou_anuncio(limpo_dl) and limpo_dl not in urls_capturadas:
+                                dbg(f"[{perfil}] URL dlproxy encontrada na resposta: {limpo_dl}")
+                                urls_capturadas.append(limpo_dl)
+                    except Exception:
+                        pass
+
+                for cand in (u, loc):
+                    if cand and not url_invalida_ou_anuncio(cand):
+                        if (
+                            "attachment" in cd
+                            or "dlproxy" in cand.lower()
+                            or "datanodes" in cand.lower()
+                            or any(ext in cand.lower() for ext in (".zip", ".rar", ".7z", ".iso"))
+                            or "octet-stream" in ct
+                        ):
+                            if cand not in urls_capturadas:
+                                dbg(f"[{perfil}] Resposta/Redirect de arquivo detectado: {cand}")
+                                urls_capturadas.append(cand)
+            except Exception:
+                pass
+
+        page.on("download", _on_download)
+        page.on("request", _on_request)
+        page.on("response", _on_response)
+
+        try:
+            dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
+            page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
+            aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=18)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
+            simular_leitura_humana(page, perfil)
+
+            titulo = ""
+            h1 = page.locator("h1").first
+            if h1.count() > 0:
+                titulo = (h1.inner_text() or "").strip()
+            dados["nome"] = limpar_nome_jogo(titulo or page.title(), id_jogo)
+
+            corpo = page.inner_text("body") or ""
+            dados["versao"] = extrair_versao(titulo + "\n" + corpo)
+            dados["tamanho"] = extrair_tamanho(corpo)
+
+            og = page.locator('meta[property="og:image"]').first
+            if og.count() > 0:
+                foto = (og.get_attribute("content") or "").strip()
+                if foto:
+                    dados["foto"] = urljoin(url_alvo, foto)
+
+            dbg(f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
+
+            btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')")
+            acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página")
+
+            if not modal_download_visivel(page):
+                page.wait_for_timeout(700)
+                fechar_abas_anuncio(context, paginas_seguras, perfil)
+                acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página (2ª tentativa)")
+
+            dialog = page.get_by_role("dialog")
+            btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I))
+            if btn_direct.count() == 0:
+                btn_direct = page.locator("a[href='#'][type='submit'], a:has-text('Download')").last
+
+            pos_clique_modal[0] = True
+            acionar_elemento(btn_direct, page, context, paginas_seguras, perfil, "Download Direct no modal")
+
+            aguardar_rede_ou_navegacao(
+                page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=15
+            )
+
+            if "/download/" not in (page.url or "") and urls_download_rota:
+                alvo_dl = urls_download_rota[0]
+                dbg(f"[{perfil}] Navegando diretamente para rota de download: {alvo_dl}")
+                try:
+                    page.goto(alvo_dl, wait_until="domcontentloaded", timeout=30000)
+                    fechar_abas_anuncio(context, paginas_seguras, perfil)
+                except Exception as e:
+                    dbg(f"[{perfil}] Aviso ao navegar para {alvo_dl}: {e}")
+
+            dbg(f"[{perfil}] URL atual após modal: {page.url}")
+
+            aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25)
+            aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
+
+            btn_copiar = page.locator("button, a, [role='button']").filter(
+                has_text=re.compile(r"copiar link|copy link", re.I)
+            )
+            if btn_copiar.count() > 0:
+                acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
+
+            link_clip = ler_clipboard(page)
+            if link_clip and link_clip not in urls_capturadas:
+                urls_capturadas.insert(0, link_clip)
+
+            for extra_u in buscar_links_na_pagina(page):
+                if extra_u not in urls_capturadas:
+                    urls_capturadas.append(extra_u)
+
+            if urls_capturadas:
+                dados["links"]["direct"] = urls_capturadas[0]
+                for idx, u_alt in enumerate(urls_capturadas[1:], start=2):
+                    dados["links"][f"mirror_{idx}"] = u_alt
+                dbg(f"[{perfil}] Links capturados: {dados['links']}")
+            elif bloqueio_cf[0]:
+                dbg(f"[{perfil}] Bloqueado pela verificação Cloudflare (403) neste ambiente/IP.")
+            else:
+                dbg(f"[{perfil}] Nenhum link direto capturado nesta execução.")
+
+        except Exception as e:
+            print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
+        finally:
+            browser.close()
+
+    return dados
+
+
+def extrair_dados_ankergames(url_alvo, headless=False, perfis=("desktop", "mobile")):
+    ultimo_resultado = None
+    proxies_tentar = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
+    for proxy_cfg in proxies_tentar:
+        for perfil in perfis:
+            res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
+            ultimo_resultado = res
+            if res.get("links"):
+                return res
+    return ultimo_resultado
+
+
+def salvar_firebase(dados, modo="novo"):
+    id_jogo = dados["id"]
+    if not dados.get("links"):
+        print(f"⚠️ Nenhum link capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+        return False
 
     ref = obter_ref_firebase(id_jogo)
     atual = ref.get() or {}
-    if isinstance(atual, dict):
-        atual.update(dados)
-        ref.set(atual)
-    else:
-        ref.set(dados)
+    if not isinstance(atual, dict):
+        atual = {}
 
-    print(f"✅ Salvo no Firebase em jogos/{id_jogo}:", flush=True)
-    print(json.dumps(dados["links"], indent=2, ensure_ascii=False), flush=True)
+    links_novos = dict(dados.get("links") or {})
+    links_antigos = atual.get("links") if isinstance(atual.get("links"), dict) else {}
 
+    if modo == "atualizar":
+        if not atual:
+            print(f"⏩ '{id_jogo}' não está cadastrado ainda (modo atualizar ignora novos).", flush=True)
+            return True
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Uso: python ankergames/capturar_local.py <url_do_jogo>", flush=True)
-        sys.exit(1)
-    capturar_e_salvar(sys.argv[1].strip())import os
-import re
-import sys
-import json
-import time
-from urllib.parse import urlparse, urljoin
-import firebase_admin
-from firebase_admin import credentials, db
-from playwright.sync_api import sync_playwright
+        links_finais = dict(links_antigos)
+        mudou_link = False
+        for k, v_novo in links_novos.items():
+            v_antigo = links_finais.get(k)
+            if v_novo and v_novo != v_antigo:
+                links_finais[k] = v_novo
+                mudou_link = True
 
-FIREBASE_DB_URL = (
-    os.environ.get("FIREBASE_DB_URL")
-    or "https://k404repacks-pc-default-rtdb.firebaseio.com"
-).rstrip("/")
-FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
-PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
-PERFIL_USER_DATA = os.path.join(PASTA_BASE, ".chrome_perfil_ankergames")
+        versao_nova = dados.get("versao") or atual.get("versao") or ""
+        versao_antiga = atual.get("versao") or ""
+        mudou_versao = bool(versao_nova and versao_nova != versao_antiga)
 
-DOMINIOS_IGNORADOS = (
-    "ankergames.net",
-    "doubleclick.net",
-    "googlesyndication",
-    "google-analytics",
-    "googletagmanager",
-    "facebook.com",
-    "instagram.com",
-    "twitter.com",
-    "x.com",
-    "youtube.com",
-    "discord.gg",
-    "discord.com",
-    "store.steampowered.com",
-    "cdn-cgi",
-    "challenges.cloudflare.com",
-)
+        if not mudou_link and not mudou_versao and not FORCE_UPDATE:
+            print(f"⏩ '{id_jogo}' sem atualização de link ou versão. Nada alterado.", flush=True)
+            return True
 
+        payload = dict(atual)
+        payload["links"] = links_finais
+        if versao_nova:
+            payload["versao"] = versao_nova
+        if dados.get("tamanho"):
+            payload["tamanho"] = dados["tamanho"]
+        if dados.get("foto"):
+            payload["foto"] = dados["foto"]
+        payload["url_origem"] = dados.get("url_origem") or atual.get("url_origem") or ""
+        payload["fonte"] = "ankergames"
 
-def gerar_id_jogo(url_origem):
-    path = urlparse(url_origem).path.strip("/")
-    partes = [p for p in path.split("/") if p and p.lower() not in ("game", "games")]
-    slug = partes[-1] if partes else "jogo-ankergames"
-    slug = re.sub(r"\.(html|php)$", "", slug, flags=re.IGNORECASE).lower()
-    slug = re.sub(r"[^a-z0-9-]+", "-", slug).strip("-")
-    return slug or "jogo-ankergames"
+        ref.set(payload)
+        print(
+            f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | Links: {len(links_finais)}",
+            flush=True,
+        )
+        return True
 
-
-def limpar_nome_jogo(titulo_raw, id_jogo):
-    t = (titulo_raw or "").strip()
-    t = re.sub(r"\s*[\|\-–—]\s*AnkerGames.*$", "", t, flags=re.IGNORECASE).strip()
-    t = re.sub(r"\s*Free\s*Download.*$", "", t, flags=re.IGNORECASE).strip()
-    t = re.sub(r"\s+", " ", t).strip()
-    if t and t.lower() not in ("ankergames", "just a moment...", "um momento..."):
-        return t
-    return id_jogo.replace("-", " ").title()
-
-
-def extrair_versao(texto):
-    m = re.search(r"\b[Vv]\s*\d+(?:\.\d+){0,4}\b", texto or "")
-    return re.sub(r"\s+", "", m.group(0)) if m else ""
-
-
-def extrair_tamanho(texto):
-    m = re.search(r"\b([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))\b", texto or "", flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", m.group(1)).replace(",", ".").strip() if m else ""
-
-
-def url_valida_download(url):
-    if not url or not url.startswith(("http://", "https://", "magnet:")):
-        return False
-    u = url.lower().strip()
-    if any(bad in u for bad in DOMINIOS_IGNORADOS):
-        return False
-    return any(k in u for k in ("dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=", "download"))
-
-
-def obter_ref_firebase(id_jogo):
-    if not FIREBASE_CREDENTIALS_JSON:
-        raise RuntimeError("Defina a variável de ambiente FIREBASE_CREDENTIALS_JSON antes de salvar.")
-    if not firebase_admin._apps:
-        info = json.loads(FIREBASE_CREDENTIALS_JSON)
-        cred = credentials.Certificate(info)
-        firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DB_URL})
-    return db.reference(f"jogos/{id_jogo}")
-
-
-def capturar_e_salvar(url_alvo, esperar_segundos=90):
-    id_jogo = gerar_id_jogo(url_alvo)
-    capturados = []
-    dados = {
+    payload = {
         "id": id_jogo,
-        "nome": id_jogo.replace("-", " ").title(),
-        "versao": "",
-        "tamanho": "",
-        "foto": "",
-        "links": {},
-        "url_origem": url_alvo,
+        "nome": dados.get("nome") or atual.get("nome") or id_jogo,
+        "versao": dados.get("versao") or atual.get("versao") or "",
+        "extra": dados.get("extra") or atual.get("extra") or "",
+        "tamanho": dados.get("tamanho") or atual.get("tamanho") or "",
+        "foto": dados.get("foto") or atual.get("foto") or "",
+        "links": links_novos,
+        "url_origem": dados["url_origem"],
         "fonte": "ankergames",
     }
 
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=PERFIL_USER_DATA,
-            channel="chrome",
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        page = context.pages[0] if context.pages else context.new_page()
+    if not FORCE_UPDATE and atual == payload:
+        print(f"⏩ '{id_jogo}' já está igual no Firebase.", flush=True)
+        return True
 
-        def _on_response(resp):
-            u = (resp.url or "").strip()
-            loc = (resp.headers.get("location") or "").strip()
-            for cand in (u, loc):
-                if url_valida_download(cand) and "/game/" not in cand.lower() and cand not in capturados:
-                    capturados.append(cand)
-                    print(f"🎯 Link detectado na rede: {cand}", flush=True)
-            try:
-                if "ankergames.net" in u and resp.status in (200, 201, 302):
-                    txt = resp.text() or ""
-                    for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", txt):
-                        limpo = m.replace("\\/", "/").strip()
-                        if url_valida_download(limpo) and limpo not in capturados:
-                            capturados.append(limpo)
-                            print(f"🎯 Link dlproxy no corpo: {limpo}", flush=True)
-            except Exception:
-                pass
+    ref.set(payload)
+    print(
+        f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
+        f"Tamanho: {payload['tamanho'] or '-'} | Links: {len(payload['links'])}",
+        flush=True,
+    )
+    print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+    return True
 
-        def _on_download(dl):
-            u = (dl.url or "").strip()
-            if url_valida_download(u) and u not in capturados:
-                capturados.append(u)
-                print(f"🎯 Evento de download capturado: {u}", flush=True)
-            try:
-                dl.cancel()
-            except Exception:
-                pass
 
-        page.on("response", _on_response)
-        page.on("download", _on_download)
+def registrar_na_lista(url_alvo):
+    pasta = os.path.dirname(ARQUIVO_JOGOS)
+    if pasta:
+        os.makedirs(pasta, exist_ok=True)
+    existentes = set()
+    if os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            existentes = {line.strip() for line in f if line.strip()}
+    if url_alvo not in existentes:
+        with open(ARQUIVO_JOGOS, "a", encoding="utf-8") as f:
+            f.write(url_alvo + "\n")
 
-        print(f"🌐 Abrindo no Chrome: {url_alvo}", flush=True)
-        page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
 
-        limite = time.time() + esperar_segundos
-        while time.time() < limite:
-            try:
-                for pg in list(context.pages):
-                    if pg != page and "ankergames.net" not in (pg.url or "").lower():
-                        pg.close()
-                titulo = (page.title() or "").lower()
-                if "just a moment" not in titulo and "um momento" not in titulo:
-                    h1 = page.locator("h1").first
-                    if h1.count() > 0:
-                        dados["nome"] = limpar_nome_jogo(h1.inner_text(), id_jogo)
-                    corpo = page.inner_text("body") or ""
-                    dados["versao"] = extrair_versao(dados["nome"] + "\n" + corpo)
-                    dados["tamanho"] = extrair_tamanho(corpo)
-                    og = page.locator('meta[property="og:image"]').first
-                    if og.count() > 0 and og.get_attribute("content"):
-                        dados["foto"] = urljoin(url_alvo, og.get_attribute("content").strip())
+def carregar_urls_para_atualizar():
+    urls = []
+    vistas = set()
 
-                    btn_dl = page.locator("button:has-text('Download'), a:has-text('Download')").first
-                    if btn_dl.count() > 0 and page.get_by_role("dialog").count() == 0:
-                        btn_dl.click()
-                        page.wait_for_timeout(800)
+    if os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            for l in f:
+                u = l.strip()
+                if u and not u.startswith("#") and u not in vistas:
+                    urls.append(u)
+                    vistas.add(u)
 
-                    dialog = page.get_by_role("dialog")
-                    if dialog.count() > 0:
-                        btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I)).first
-                        if btn_direct.count() > 0:
-                            btn_direct.click()
-                            page.wait_for_timeout(1200)
-            except Exception:
-                pass
+    try:
+        todos = obter_ref_firebase().get() or {}
+        if isinstance(todos, dict):
+            for _, item in todos.items():
+                if isinstance(item, dict) and item.get("fonte") == "ankergames":
+                    u = (item.get("url_origem") or "").strip()
+                    if u and u not in vistas:
+                        urls.append(u)
+                        vistas.add(u)
+    except Exception as e:
+        dbg(f"Aviso ao ler URLs do Firebase: {e}")
 
-            if capturados:
-                break
-            page.wait_for_timeout(1000)
-
-        context.close()
-
-    if not capturados:
-        print("⚠️ Nenhum link capturado dentro do tempo limite.", flush=True)
-        return
-
-    dados["links"]["direct"] = capturados[0]
-    for idx, link_extra in enumerate(capturados[1:], start=2):
-        dados["links"][f"mirror_{idx}"] = link_extra
-
-    ref = obter_ref_firebase(id_jogo)
-    atual = ref.get() or {}
-    if isinstance(atual, dict):
-        atual.update(dados)
-        ref.set(atual)
-    else:
-        ref.set(dados)
-
-    print(f"✅ Salvo no Firebase em jogos/{id_jogo}:", flush=True)
-    print(json.dumps(dados["links"], indent=2, ensure_ascii=False), flush=True)
+    return urls
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Uso: python ankergames/capturar_local.py <url_do_jogo>", flush=True)
-        sys.exit(1)
-    capturar_e_salvar(sys.argv[1].strip())
+    raw = sys.argv[1:]
+    flags = {a for a in raw if a.startswith("--")}
+    pos = [a for a in raw if not a.startswith("--")]
+
+    modo_exec = "novo"
+    perfis_exec = ("desktop", "mobile")
+
+    for a in raw:
+        if a.startswith("--modo="):
+            modo_exec = a.split("=", 1)[1].strip().lower()
+        elif a.startswith("--perfil="):
+            p_val = a.split("=", 1)[1].strip().lower()
+            if p_val == "desktop":
+                perfis_exec = ("desktop",)
+            elif p_val == "mobile":
+                perfis_exec = ("mobile",)
+            else:
+                perfis_exec = ("desktop", "mobile")
+
+    if "--atualizar" in flags:
+        modo_exec = "atualizar"
+    elif "--novo" in flags:
+        modo_exec = "novo"
+
+    if "--mobile" in flags:
+        perfis_exec = ("mobile",)
+    elif "--desktop" in flags:
+        perfis_exec = ("desktop",)
+    elif "--ambos" in flags:
+        perfis_exec = ("desktop", "mobile")
+
+    if "--force" in flags:
+        FORCE_UPDATE = True
+
+    headless_exec = HEADLESS_MODE
+    if "--headed" in flags or "--local" in flags:
+        headless_exec = False
+    elif "--headless" in flags:
+        headless_exec = True
+
+    if pos and pos[0].startswith("http"):
+        u = pos[0].strip()
+        res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
+        if salvar_firebase(res, modo=modo_exec):
+            registrar_na_lista(u)
+    elif modo_exec == "atualizar":
+        urls = carregar_urls_para_atualizar()
+        if not urls:
+            print("⚠️ Nenhuma URL encontrada para atualizar.", flush=True)
+        for u in urls:
+            res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
+            salvar_firebase(res, modo="atualizar")
+    elif os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            urls = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+        if not urls:
+            print(f"⚠️ Nenhum link em '{ARQUIVO_JOGOS}'.", flush=True)
+        for u in urls:
+            res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
+            salvar_firebase(res, modo="novo")
+    else:
+        print(
+            "Uso: python ankergames/extrair_ankergames.py <url_do_jogo> [--novo|--atualizar] [--desktop|--mobile|--ambos] [--headed] [--force]",
+            flush=True,
+        )
