@@ -43,11 +43,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Instalar dependências
+      - name: Instalar dependências e Xvfb
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
           python -m pip install --upgrade pip
           pip install firebase-admin playwright playwright-stealth
-          python -m playwright install chromium
+          python -m playwright install chromium --with-deps
 
       - name: Rodar robô AnkerGames
         env:
@@ -55,11 +57,12 @@ jobs:
           FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
           PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
           FORCE_UPDATE: ${{ inputs.force }}
+          HEADLESS: "false"
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            python ankergames/extrair_ankergames.py --atualizar --perfil=ambos
+            xvfb-run -a --server-args="-screen 0 1366x768x24" python ankergames/extrair_ankergames.py --atualizar --perfil=ambos --headed
           elif [ -n "${{ inputs.url_jogo }}" ]; then
-            python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}" --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }}
+            xvfb-run -a --server-args="-screen 0 1366x768x24" python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}" --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }} --headed
           else
-            python ankergames/extrair_ankergames.py --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }}
+            xvfb-run -a --server-args="-screen 0 1366x768x24" python ankergames/extrair_ankergames.py --modo=${{ inputs.acao }} --perfil=${{ inputs.perfil }} --headed
           fi
