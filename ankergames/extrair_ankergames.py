@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import random
 from urllib.parse import urlparse, urljoin
 import firebase_admin
 from firebase_admin import credentials, db
@@ -18,6 +19,7 @@ FIREBASE_DB_URL = (
     or "https://k404repacks-pc-default-rtdb.firebaseio.com"
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
+PROXY_SERVER = (os.environ.get("PROXY_SERVER") or "").strip()
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
 HEADLESS_MODE = os.environ.get("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
@@ -123,7 +125,7 @@ def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
 
 def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https://ankergames.net/"):
     base_headers = {
-        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept-Language": "pt-PT,pt;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": url_referencia,
     }
     if perfil == "mobile":
@@ -131,12 +133,14 @@ def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https:/
             user_agent=(
                 "Mozilla/5.0 (Linux; Android 14; SM-A256E) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/126.0.0.0 Mobile Safari/537.36"
+                "Chrome/128.0.0.0 Mobile Safari/537.36"
             ),
             viewport={"width": 390, "height": 844},
             device_scale_factor=2.625,
             is_mobile=True,
             has_touch=True,
+            locale="pt-PT",
+            timezone_id="Africa/Maputo",
             extra_http_headers=base_headers,
             accept_downloads=True,
             permissions=["clipboard-read", "clipboard-write"],
@@ -146,56 +150,49 @@ def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https:/
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/126.0.0.0 Safari/537.36"
+            "Chrome/128.0.0.0 Safari/537.36"
         ),
         viewport={"width": 1366, "height": 768},
+        locale="pt-PT",
+        timezone_id="Africa/Maputo",
         extra_http_headers=base_headers,
         accept_downloads=True,
         permissions=["clipboard-read", "clipboard-write"],
     )
 
 
-def inspecionar_estado_modal(page, perfil):
+def aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
+        try:
+            titulo = (page.title() or "").lower()
+            corpo = (page.inner_text("body") or "").lower()
+            bloqueado = (
+                "just a moment" in titulo
+                or "um momento" in titulo
+                or "verificando..." in corpo
+                or "conclua a verificação rápida" in corpo
+            )
+            if not bloqueado:
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(800)
+    return False
+
+
+def simular_leitura_humana(page, perfil):
     try:
-        info = page.evaluate(
-            """() => {
-                const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(el => {
-                    const r = el.getBoundingClientRect();
-                    const st = window.getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
-                });
-                const dlBtns = Array.from(document.querySelectorAll('a, button, [role="button"]')).filter(el => {
-                    const r = el.getBoundingClientRect();
-                    const st = window.getComputedStyle(el);
-                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && txt.includes('download');
-                }).map(el => ({
-                    tag: el.tagName.toLowerCase(),
-                    txt: (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 40),
-                    click: el.getAttribute('@click.prevent') || el.getAttribute('@click') || el.getAttribute('x-on:click') || '',
-                    wire: el.getAttribute('wire:click') || '',
-                    href: el.getAttribute('href') || ''
-                }));
-                const csrfMeta = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
-                return {
-                    dialogs_visiveis: dialogs.length,
-                    tem_csrf: Boolean(csrfMeta),
-                    texto_dialog: dialogs.length ? (dialogs[0].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 160) : '',
-                    botoes_download_visiveis: dlBtns
-                };
-            }"""
+        page.mouse.move(
+            random.randint(180, 650) if perfil == "desktop" else random.randint(80, 280),
+            random.randint(180, 500),
+            steps=10,
         )
-        dbg(
-            f"[{perfil}] Estado -> dialogs={info.get('dialogs_visiveis')} | csrf={info.get('tem_csrf')} | "
-            f"botoes_dl={len(info.get('botoes_download_visiveis') or [])} | "
-            f"detalhes={json.dumps(info.get('botoes_download_visiveis') or [], ensure_ascii=False)}"
-        )
-        if info.get("texto_dialog"):
-            dbg(f"[{perfil}] Texto do modal: {info.get('texto_dialog')}")
-        return info
-    except Exception as e:
-        dbg(f"[{perfil}] Falha ao inspecionar estado: {e}")
-        return {}
+        page.mouse.wheel(0, random.randint(180, 420))
+        page.wait_for_timeout(random.randint(450, 900))
+    except Exception:
+        pass
 
 
 def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", rotulo="elemento"):
@@ -206,14 +203,13 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
     alvo = locator.first
     try:
         alvo.scroll_into_view_if_needed(timeout=5000)
-        page.wait_for_timeout(250)
+        page.wait_for_timeout(random.randint(250, 500))
     except Exception:
         pass
 
     box = alvo.bounding_box()
     if not box:
         try:
-            dbg(f"[{perfil}] Sem box em '{rotulo}', tentando evaluate click...")
             alvo.evaluate("el => el.click()")
             page.wait_for_timeout(800)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
@@ -222,8 +218,8 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
             dbg(f"[{perfil}] Falha ao acionar '{rotulo}': {e}")
             return False
 
-    cx = box["x"] + box["width"] / 2.0
-    cy = box["y"] + box["height"] / 2.0
+    cx = box["x"] + box["width"] / 2.0 + random.uniform(-2.0, 2.0)
+    cy = box["y"] + box["height"] / 2.0 + random.uniform(-2.0, 2.0)
     dbg(f"[{perfil}] Interagindo em ({cx:.1f}, {cy:.1f}) em '{rotulo}'...")
 
     if perfil == "mobile":
@@ -232,8 +228,8 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
         except Exception:
             page.mouse.click(cx, cy)
     else:
-        page.mouse.move(cx, cy, steps=8)
-        page.wait_for_timeout(150)
+        page.mouse.move(cx, cy, steps=10)
+        page.wait_for_timeout(random.randint(140, 260))
         page.mouse.click(cx, cy)
 
     page.wait_for_timeout(900)
@@ -241,7 +237,7 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
     if fechar_abas_anuncio(context, paginas_seguras, perfil):
         dbg(f"[{perfil}] Anúncio fechado após ação em '{rotulo}'; repetindo...")
         page.bring_to_front()
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(450)
         box2 = alvo.bounding_box() or box
         cx2 = box2["x"] + box2["width"] / 2.0
         cy2 = box2["y"] + box2["height"] / 2.0
@@ -251,7 +247,7 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
             except Exception:
                 page.mouse.click(cx2, cy2)
         else:
-            page.mouse.move(cx2, cy2, steps=8)
+            page.mouse.move(cx2, cy2, steps=10)
             page.wait_for_timeout(150)
             page.mouse.click(cx2, cy2)
         page.wait_for_timeout(900)
@@ -284,7 +280,7 @@ def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rot
     return False
 
 
-def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25):
+def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=30):
     prazo = time.time() + max_segundos
     while time.time() < prazo:
         fechar_abas_anuncio(context, paginas_seguras, perfil)
@@ -368,12 +364,21 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
     urls_capturadas = []
     urls_download_rota = []
     pos_clique_modal = [False]
+    bloqueio_cf = [False]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=headless,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+        }
+        if PROXY_SERVER:
+            launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+
+        browser = p.chromium.launch(**launch_kwargs)
         context = criar_contexto_ankergames(browser, perfil=perfil, url_referencia=url_alvo)
         page = context.new_page()
         if stealth_sync:
@@ -423,8 +428,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 if "ankergames.net" in u and resp.status in (200, 201, 302, 403, 419, 422, 429):
                     try:
                         corpo_resp = resp.text() or ""
-                        if resp.status == 403 or "generate-download-url" in u:
-                            dbg(f"[{perfil}] Corpo ({resp.status}) de {u}: {corpo_resp[:300]}")
+                        if "just a moment" in corpo_resp.lower() and resp.status == 403:
+                            bloqueio_cf[0] = True
+                            dbg(f"[{perfil}] Desafio Cloudflare (403 Just a moment...) em {u}")
+                        elif resp.status == 403 or "generate-download-url" in u:
+                            dbg(f"[{perfil}] Corpo ({resp.status}) de {u}: {corpo_resp[:220]}")
                         for m in re.findall(
                             r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
                             corpo_resp,
@@ -462,9 +470,10 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
 
         try:
             dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
-            page.goto(url_alvo, wait_until="networkidle", timeout=60000)
+            page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
+            aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=15)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
-            page.wait_for_timeout(2000)
+            simular_leitura_humana(page, perfil)
 
             titulo = ""
             h1 = page.locator("h1").first
@@ -483,7 +492,6 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                     dados["foto"] = urljoin(url_alvo, foto)
 
             dbg(f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
-            inspecionar_estado_modal(page, perfil)
 
             btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')")
             acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página")
@@ -492,8 +500,6 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 page.wait_for_timeout(700)
                 fechar_abas_anuncio(context, paginas_seguras, perfil)
                 acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página (2ª tentativa)")
-
-            inspecionar_estado_modal(page, perfil)
 
             dialog = page.get_by_role("dialog")
             btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I))
@@ -517,8 +523,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                     dbg(f"[{perfil}] Aviso ao navegar para {alvo_dl}: {e}")
 
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
-            inspecionar_estado_modal(page, perfil)
 
+            aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25)
             aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
@@ -541,6 +547,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 for idx, u_alt in enumerate(urls_capturadas[1:], start=2):
                     dados["links"][f"mirror_{idx}"] = u_alt
                 dbg(f"[{perfil}] Links capturados: {dados['links']}")
+            elif bloqueio_cf[0]:
+                dbg(f"[{perfil}] Bloqueado pela verificação Cloudflare (403) neste ambiente/IP.")
             else:
                 dbg(f"[{perfil}] Nenhum link direto capturado nesta execução.")
 
