@@ -25,6 +25,8 @@ DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
+PROXY_PADRAO_NOVO = "45.38.107.97:6014:mlrahwbr:hgze4rg0ynmy"
+
 DOMINIOS_IGNORADOS = (
     "ankergames.net",
     "doubleclick.net",
@@ -50,7 +52,7 @@ def dbg(msg):
         print(f"   [DEBUG] {msg}", flush=True)
 
 
-def normalizar_proxy(valor_bruto):
+def parsear_proxy_unico(valor_bruto):
     bruto = (valor_bruto or "").strip()
     if not bruto:
         return None
@@ -84,8 +86,26 @@ def normalizar_proxy(valor_bruto):
     return None
 
 
-PROXY_RAW = os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or ""
-PROXY_CONFIG = normalizar_proxy(PROXY_RAW)
+def listar_proxies():
+    raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
+    tokens = []
+    if raw_env:
+        for linha in re.split(r"[\r\n,]+", raw_env):
+            item = linha.strip()
+            if item:
+                tokens.append(item)
+    if PROXY_PADRAO_NOVO not in tokens:
+        tokens.append(PROXY_PADRAO_NOVO)
+
+    configs = []
+    for t in tokens:
+        cfg = parsear_proxy_unico(t)
+        if cfg and cfg not in configs:
+            configs.append(cfg)
+    return configs
+
+
+PROXIES_DISPONIVEIS = listar_proxies()
 
 
 def obter_ref_firebase(caminho=""):
@@ -385,7 +405,7 @@ def ler_clipboard(page):
     return ""
 
 
-def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
+def extrair_com_perfil(url_alvo, perfil="desktop", headless=True, proxy_cfg=None):
     id_jogo = gerar_id_jogo(url_alvo)
     dados = {
         "id": id_jogo,
@@ -412,11 +432,9 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 "--disable-dev-shm-usage",
             ],
         }
-        if PROXY_CONFIG:
-            launch_kwargs["proxy"] = PROXY_CONFIG
-            dbg(f"[{perfil}] Proxy ativo: {PROXY_CONFIG.get('server')} (auth={bool(PROXY_CONFIG.get('username'))})")
-        elif PROXY_RAW:
-            dbg(f"[{perfil}] Aviso: formato de proxy não reconhecido em PROXY_SERVER.")
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            dbg(f"[{perfil}] Proxy ativo: {proxy_cfg.get('server')} (auth={bool(proxy_cfg.get('username'))})")
 
         browser = p.chromium.launch(**launch_kwargs)
         context = criar_contexto_ankergames(browser, perfil=perfil, url_referencia=url_alvo)
@@ -602,11 +620,13 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
 
 def extrair_dados_ankergames(url_alvo, headless=True, perfis=("desktop", "mobile")):
     ultimo_resultado = None
-    for perfil in perfis:
-        res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless)
-        ultimo_resultado = res
-        if res.get("links"):
-            return res
+    proxies_tentar = PROXIES_DISPONIVEIS or [None]
+    for proxy_cfg in proxies_tentar:
+        for perfil in perfis:
+            res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
+            ultimo_resultado = res
+            if res.get("links"):
+                return res
     return ultimo_resultado
 
 
