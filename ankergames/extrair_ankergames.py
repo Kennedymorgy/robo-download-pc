@@ -26,7 +26,6 @@ PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
-    "ankergames.net",
     "doubleclick.net",
     "googlesyndication",
     "google-analytics",
@@ -149,6 +148,8 @@ def url_invalida_ou_anuncio(url):
         return True
     u = url.lower().strip()
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
+        return True
+    if u.endswith((".css", ".js", ".woff", ".woff2", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")):
         return True
     if any(k in u for k in ("utm_source=", "click_id=", "popup", "adblock")):
         return True
@@ -327,20 +328,20 @@ def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rot
     return False
 
 
-def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=30):
+def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=35):
     prazo = time.time() + max_segundos
     while time.time() < prazo:
         fechar_abas_anuncio(context, paginas_seguras, perfil)
         try:
             corpo = (page.inner_text("body") or "").lower()
             tem_copiar = page.locator("button, a, [role='button']").filter(
-                has_text=re.compile(r"copiar link|copy link", re.I)
+                has_text=re.compile(r"copiar link|copy link|baixar|download", re.I)
             ).count() > 0
-            if tem_copiar or ("ready!" in corpo and "verificando..." not in corpo):
+            if (tem_copiar or "ready!" in corpo) and "verificando..." not in corpo and "generating" not in corpo:
                 return True
         except Exception:
             pass
-        page.wait_for_timeout(700)
+        page.wait_for_timeout(800)
     return False
 
 
@@ -350,10 +351,10 @@ def buscar_links_na_pagina(page):
         candidatos = page.evaluate(
             """() => {
                 const out = [];
-                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link]').forEach(el => {
-                    for (const attr of ['href', 'value', 'data-url', 'data-href', 'data-link']) {
+                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link], [x-data]').forEach(el => {
+                    for (const attr of ['href', 'value', 'data-url', 'data-href', 'data-link', 'x-data']) {
                         const v = el.getAttribute(attr);
-                        if (v && v.startsWith('http')) out.push(v.trim());
+                        if (v) out.push(v.trim());
                     }
                     const txt = (el.innerText || el.textContent || '').trim();
                     if (txt.startsWith('http')) out.push(txt);
@@ -365,14 +366,15 @@ def buscar_links_na_pagina(page):
             }"""
         )
         for c in candidatos or []:
-            c_limpo = c.replace("&amp;", "&").strip()
-            if not url_invalida_ou_anuncio(c_limpo):
-                if any(
-                    k in c_limpo.lower()
-                    for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
-                ):
-                    if c_limpo not in encontrados:
-                        encontrados.append(c_limpo)
+            for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(c)):
+                c_limpo = sub.replace("&amp;", "&").strip()
+                if not url_invalida_ou_anuncio(c_limpo):
+                    if any(
+                        k in c_limpo.lower()
+                        for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
+                    ):
+                        if c_limpo not in encontrados:
+                            encontrados.append(c_limpo)
     except Exception as e:
         dbg(f"Erro ao extrair links do DOM: {e}")
     return encontrados
@@ -449,7 +451,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         def _on_request(req):
             try:
                 u = (req.url or "").strip()
-                if pos_clique_modal[0] and "ankergames.net" in u:
+                if pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
                     dbg(f"[{perfil}] REQ pós-modal: {req.method} {u[:120]}")
                 if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
                     dbg(f"[{perfil}] Rota /download/ detectada: {u}")
@@ -469,7 +471,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 cd = (resp.headers.get("content-disposition") or "").lower()
                 ct = (resp.headers.get("content-type") or "").lower()
 
-                if pos_clique_modal[0] and "ankergames.net" in u:
+                if pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
                     dbg(f"[{perfil}] RESP pós-modal: {resp.status} {u[:120]} loc={loc[:80]}")
 
                 if "/download/" in loc and loc not in urls_download_rota:
@@ -575,7 +577,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25)
-            aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25)
+            aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=30)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
             btn_copiar = page.locator("button, a, [role='button']").filter(
@@ -591,6 +593,10 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             for extra_u in buscar_links_na_pagina(page):
                 if extra_u not in urls_capturadas:
                     urls_capturadas.append(extra_u)
+
+            if not urls_capturadas and "/download/" in (page.url or ""):
+                urls_capturadas.append(page.url.strip())
+                dbg(f"[{perfil}] Usando rota /download/ capturada como link fallback.")
 
             if urls_capturadas:
                 dados["links"]["direct"] = urls_capturadas[0]
