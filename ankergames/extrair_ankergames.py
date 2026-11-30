@@ -151,7 +151,7 @@ def criar_contexto_ankergames(browser, perfil="desktop"):
 
 def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", rotulo="elemento"):
     if locator.count() == 0:
-        dbg(f"Elemento '{rotulo}' não encontrado.")
+        dbg(f"[{perfil}] Elemento '{rotulo}' não encontrado.")
         return False
 
     alvo = locator.first
@@ -169,7 +169,7 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
             fechar_abas_anuncio(context, paginas_seguras)
             return True
         except Exception as e:
-            dbg(f"Falha ao acionar '{rotulo}': {e}")
+            dbg(f"[{perfil}] Falha ao acionar '{rotulo}': {e}")
             return False
 
     cx = box["x"] + box["width"] / 2.0
@@ -221,6 +221,16 @@ def modal_download_visivel(page):
             return True
     except Exception:
         pass
+    return False
+
+
+def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=20):
+    prazo = time.time() + timeout_s
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras)
+        if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
+            return True
+        page.wait_for_timeout(500)
     return False
 
 
@@ -365,6 +375,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                             if full_dl not in urls_download_rota:
                                 dbg(f"[{perfil}] URL /download/ encontrada na resposta: {full_dl}")
                                 urls_download_rota.append(full_dl)
+                        for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", corpo_resp):
+                            limpo_dl = m.replace("\\/", "/").strip()
+                            if not url_invalida_ou_anuncio(limpo_dl) and limpo_dl not in urls_capturadas:
+                                dbg(f"[{perfil}] URL dlproxy encontrada na resposta: {limpo_dl}")
+                                urls_capturadas.append(limpo_dl)
                     except Exception:
                         pass
 
@@ -426,17 +441,17 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
 
             acionar_elemento(btn_direct, page, context, paginas_seguras, perfil, "Download Direct no modal")
 
-            prazo = time.time() + 18.0
-            while time.time() < prazo:
-                fechar_abas_anuncio(context, paginas_seguras)
-                if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
-                    break
-                page.wait_for_timeout(500)
+            aguardar_rede_ou_navegacao(
+                page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=15
+            )
 
-            if "/download/" not in (page.url or "") and btn_direct.count() > 0:
+            if "/download/" not in (page.url or "") and not urls_download_rota and btn_direct.count() > 0:
                 try:
+                    dbg(f"[{perfil}] Tentando clique direto no elemento do modal...")
                     btn_direct.first.evaluate("el => el.click()")
-                    page.wait_for_timeout(1500)
+                    aguardar_rede_ou_navegacao(
+                        page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=10
+                    )
                 except Exception:
                     pass
 
@@ -496,8 +511,8 @@ def extrair_dados_ankergames(url_alvo, headless=True, perfis=("desktop", "mobile
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    if not dados.get("links") and not dados.get("versao") and not dados.get("tamanho"):
-        print(f"⚠️ Nada útil extraído para '{id_jogo}'.", flush=True)
+    if not dados.get("links"):
+        print(f"⚠️ Nenhum link capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
     ref = obter_ref_firebase(id_jogo)
@@ -515,12 +530,11 @@ def salvar_firebase(dados, modo="novo"):
 
         links_finais = dict(links_antigos)
         mudou_link = False
-        if links_novos:
-            for k, v_novo in links_novos.items():
-                v_antigo = links_finais.get(k)
-                if v_novo and v_novo != v_antigo:
-                    links_finais[k] = v_novo
-                    mudou_link = True
+        for k, v_novo in links_novos.items():
+            v_antigo = links_finais.get(k)
+            if v_novo and v_novo != v_antigo:
+                links_finais[k] = v_novo
+                mudou_link = True
 
         versao_nova = dados.get("versao") or atual.get("versao") or ""
         versao_antiga = atual.get("versao") or ""
@@ -548,7 +562,6 @@ def salvar_firebase(dados, modo="novo"):
         )
         return True
 
-    links_finais = links_novos if links_novos else links_antigos
     payload = {
         "id": id_jogo,
         "nome": dados.get("nome") or atual.get("nome") or id_jogo,
@@ -556,7 +569,7 @@ def salvar_firebase(dados, modo="novo"):
         "extra": dados.get("extra") or atual.get("extra") or "",
         "tamanho": dados.get("tamanho") or atual.get("tamanho") or "",
         "foto": dados.get("foto") or atual.get("foto") or "",
-        "links": links_finais,
+        "links": links_novos,
         "url_origem": dados["url_origem"],
         "fonte": "ankergames",
     }
@@ -571,8 +584,7 @@ def salvar_firebase(dados, modo="novo"):
         f"Tamanho: {payload['tamanho'] or '-'} | Links: {len(payload['links'])}",
         flush=True,
     )
-    if payload["links"]:
-        print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+    print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
     return True
 
 
