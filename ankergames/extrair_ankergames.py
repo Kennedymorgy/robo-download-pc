@@ -121,7 +121,11 @@ def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
     return fechou
 
 
-def criar_contexto_ankergames(browser, perfil="desktop"):
+def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https://ankergames.net/"):
+    base_headers = {
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": url_referencia,
+    }
     if perfil == "mobile":
         return browser.new_context(
             user_agent=(
@@ -133,6 +137,7 @@ def criar_contexto_ankergames(browser, perfil="desktop"):
             device_scale_factor=2.625,
             is_mobile=True,
             has_touch=True,
+            extra_http_headers=base_headers,
             accept_downloads=True,
             permissions=["clipboard-read", "clipboard-write"],
         )
@@ -144,6 +149,7 @@ def criar_contexto_ankergames(browser, perfil="desktop"):
             "Chrome/126.0.0.0 Safari/537.36"
         ),
         viewport={"width": 1366, "height": 768},
+        extra_http_headers=base_headers,
         accept_downloads=True,
         permissions=["clipboard-read", "clipboard-write"],
     )
@@ -170,15 +176,17 @@ def inspecionar_estado_modal(page, perfil):
                     wire: el.getAttribute('wire:click') || '',
                     href: el.getAttribute('href') || ''
                 }));
+                const csrfMeta = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
                 return {
                     dialogs_visiveis: dialogs.length,
+                    tem_csrf: Boolean(csrfMeta),
                     texto_dialog: dialogs.length ? (dialogs[0].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 160) : '',
                     botoes_download_visiveis: dlBtns
                 };
             }"""
         )
         dbg(
-            f"[{perfil}] Estado -> dialogs={info.get('dialogs_visiveis')} | "
+            f"[{perfil}] Estado -> dialogs={info.get('dialogs_visiveis')} | csrf={info.get('tem_csrf')} | "
             f"botoes_dl={len(info.get('botoes_download_visiveis') or [])} | "
             f"detalhes={json.dumps(info.get('botoes_download_visiveis') or [], ensure_ascii=False)}"
         )
@@ -366,7 +374,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
             headless=headless,
             args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
         )
-        context = criar_contexto_ankergames(browser, perfil=perfil)
+        context = criar_contexto_ankergames(browser, perfil=perfil, url_referencia=url_alvo)
         page = context.new_page()
         if stealth_sync:
             stealth_sync(page)
@@ -412,11 +420,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
-                if "ankergames.net" in u and resp.status in (200, 201, 302):
+                if "ankergames.net" in u and resp.status in (200, 201, 302, 403, 419, 422, 429):
                     try:
                         corpo_resp = resp.text() or ""
-                        if pos_clique_modal[0] and ("download" in corpo_resp.lower() or "dlproxy" in corpo_resp.lower()):
-                            dbg(f"[{perfil}] Trecho resposta ({u[:80]}): {corpo_resp[:220]}")
+                        if resp.status == 403 or "generate-download-url" in u:
+                            dbg(f"[{perfil}] Corpo ({resp.status}) de {u}: {corpo_resp[:300]}")
                         for m in re.findall(
                             r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
                             corpo_resp,
@@ -454,7 +462,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
 
         try:
             dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
-            page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
+            page.goto(url_alvo, wait_until="networkidle", timeout=60000)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
             page.wait_for_timeout(2000)
 
@@ -498,16 +506,6 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
             aguardar_rede_ou_navegacao(
                 page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=15
             )
-
-            if "/download/" not in (page.url or "") and not urls_download_rota and btn_direct.count() > 0:
-                try:
-                    dbg(f"[{perfil}] Tentando clique direto no elemento do modal...")
-                    btn_direct.first.evaluate("el => el.click()")
-                    aguardar_rede_ou_navegacao(
-                        page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=10
-                    )
-                except Exception:
-                    pass
 
             if "/download/" not in (page.url or "") and urls_download_rota:
                 alvo_dl = urls_download_rota[0]
