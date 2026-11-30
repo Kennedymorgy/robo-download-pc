@@ -117,8 +117,100 @@ def fechar_abas_anuncio(context, paginas_seguras):
                     pass
 
 
+def limpar_overlays_bloqueadores(page):
+    try:
+        page.evaluate(
+            """() => {
+                // Fecha/oculta backdrops abertos de modal que interceptam cliques fora do diálogo
+                document.querySelectorAll('[x-show="downloadOpen"]').forEach(el => {
+                    const style = window.getComputedStyle(el);
+                    if (style.position === 'fixed' && !el.querySelector('[role="dialog"]')) {
+                        el.style.pointerEvents = 'none';
+                    }
+                });
+                // Remove overlays transparentes gigantes que não sejam role="dialog"
+                document.querySelectorAll('div, section').forEach(el => {
+                    if (el.getAttribute('role') === 'dialog' || el.closest('[role="dialog"]')) return;
+                    const st = window.getComputedStyle(el);
+                    const z = parseInt(st.zIndex || '0', 10);
+                    const r = el.getBoundingClientRect();
+                    if (st.position === 'fixed' && z >= 40 && r.width > window.innerWidth * 0.8 && r.height > window.innerHeight * 0.8) {
+                        const txt = (el.innerText || '').trim().toLowerCase();
+                        if (!txt.includes('link para baixar') && !txt.includes('direct')) {
+                            el.style.pointerEvents = 'none';
+                        }
+                    }
+                });
+            }"""
+        )
+    except Exception:
+        pass
+
+
+def clique_seguro(locator, page, context, paginas_seguras, timeout=7000):
+    if locator.count() == 0:
+        return False
+    alvo = locator.first
+    try:
+        alvo.scroll_into_view_if_needed(timeout=4000)
+    except Exception:
+        pass
+    limpar_overlays_bloqueadores(page)
+    fechar_abas_anuncio(context, paginas_seguras)
+
+    try:
+        alvo.click(timeout=timeout)
+        return True
+    except Exception as e1:
+        dbg(f"Click normal falhou ({e1}), tentando force=True...")
+        limpar_overlays_bloqueadores(page)
+        try:
+            alvo.click(force=True, timeout=timeout)
+            return True
+        except Exception as e2:
+            dbg(f"Click force falhou ({e2}), tentando JS click / dispatch...")
+            try:
+                alvo.evaluate(
+                    """el => {
+                        el.dispatchEvent(new CustomEvent('open-download-modal', { bubbles: true }));
+                        if (typeof el.click === 'function') el.click();
+                    }"""
+                )
+                return True
+            except Exception:
+                return False
+
+
+def buscar_links_na_pagina(page):
+    encontrados = []
+    try:
+        candidatos = page.evaluate(
+            """() => {
+                const out = [];
+                document.querySelectorAll('a[href], button[data-url], button[data-href], [data-download-url]').forEach(el => {
+                    for (const attr of ['href', 'data-url', 'data-href', 'data-download-url']) {
+                        const v = el.getAttribute(attr);
+                        if (v && v.trim()) out.push(v.trim());
+                    }
+                });
+                const html = document.documentElement.innerHTML || '';
+                const matches = html.match(/https?:\\/\\/[^"'\\s<>\\\\]+/g) || [];
+                for (const m of matches) out.push(m);
+                return out;
+            }"""
+        )
+        for c in candidatos or []:
+            if not url_invalida_ou_anuncio(c):
+                if any(h in c.lower() for h in ("datanodes", "gofile", "pixeldrain", "buzzheavier", "mediafire", ".zip", ".rar", ".7z", ".iso", "/d/", "download")):
+                    if c not in encontrados:
+                        encontrados.append(c)
+    except Exception as e:
+        dbg(f"Erro ao varrer URLs na página: {e}")
+    return encontrados
+
+
 def ler_clipboard(page):
-    for _ in range(4):
+    for _ in range(3):
         try:
             txt = (
                 page.evaluate(
@@ -130,18 +222,7 @@ def ler_clipboard(page):
                 return txt
         except Exception:
             pass
-
-        try:
-            import tkinter as tk
-            r = tk.Tk()
-            r.withdraw()
-            txt_tk = (r.clipboard_get() or "").strip()
-            r.destroy()
-            if txt_tk and not url_invalida_ou_anuncio(txt_tk):
-                return txt_tk
-        except Exception:
-            pass
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(250)
     return ""
 
 
@@ -158,7 +239,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
         "links": {},
     }
 
-    url_download_interceptada = ""
+    urls_capturadas = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -182,17 +263,30 @@ def extrair_dados_ankergames(url_alvo, headless=True):
         paginas_seguras = {page}
 
         def _on_download(dl):
-            nonlocal url_download_interceptada
             u = (dl.url or "").strip()
             dbg(f"Evento de download detectado: {u}")
-            if u and not url_invalida_ou_anuncio(u) and not url_download_interceptada:
-                url_download_interceptada = u
+            if u and not url_invalida_ou_anuncio(u) and u not in urls_capturadas:
+                urls_capturadas.append(u)
             try:
                 dl.cancel()
             except Exception:
                 pass
 
+        def _on_response(resp):
+            try:
+                u = (resp.url or "").strip()
+                cd = (resp.headers.get("content-disposition") or "").lower()
+                ct = (resp.headers.get("content-type") or "").lower()
+                if not url_invalida_ou_anuncio(u):
+                    if "attachment" in cd or any(ext in u.lower() for ext in (".zip", ".rar", ".7z", ".iso")) or "octet-stream" in ct:
+                        if u not in urls_capturadas:
+                            dbg(f"Resposta de arquivo detectada: {u}")
+                            urls_capturadas.append(u)
+            except Exception:
+                pass
+
         page.on("download", _on_download)
+        page.on("response", _on_response)
 
         try:
             dbg(f"Abrindo página do jogo: {url_alvo}")
@@ -218,37 +312,40 @@ def extrair_dados_ankergames(url_alvo, headless=True):
 
             dbg(f"Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
 
-            btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')").first
+            # 1) Clicar no botão Download principal da página do jogo
+            btn_dl_jogo = page.locator(
+                "button:has-text('Download'), a:has-text('Download'), [class*='btn']:has-text('Download')"
+            )
             if btn_dl_jogo.count() > 0:
-                btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
-                btn_dl_jogo.click(timeout=5000)
+                clique_seguro(btn_dl_jogo, page, context, paginas_seguras)
                 page.wait_for_timeout(1200)
                 fechar_abas_anuncio(context, paginas_seguras)
 
-                modal = page.locator("text=Link para baixar").first
+                modal = page.locator("[role='dialog']:visible, text=Link para baixar").first
                 if modal.count() == 0:
                     page.wait_for_timeout(800)
                     fechar_abas_anuncio(context, paginas_seguras)
-                    if btn_dl_jogo.count() > 0:
-                        btn_dl_jogo.click(timeout=5000)
-                        page.wait_for_timeout(1200)
-                        fechar_abas_anuncio(context, paginas_seguras)
+                    clique_seguro(btn_dl_jogo, page, context, paginas_seguras)
+                    page.wait_for_timeout(1200)
+                    fechar_abas_anuncio(context, paginas_seguras)
 
+            # 2) Dentro do modal "Link para baixar", clicar no Download do Direct
             btn_direct = page.locator(
-                "[role='dialog'] button:has-text('Download'), [role='dialog'] a:has-text('Download'), "
-                ".modal button:has-text('Download'), .modal a:has-text('Download')"
-            ).first
-            if btn_direct.count() == 0:
-                todos_dl = page.locator("button:has-text('Download'), a:has-text('Download')")
-                if todos_dl.count() > 1:
-                    btn_direct = todos_dl.nth(1)
+                "[role='dialog']:visible button:has-text('Download'), "
+                "[role='dialog']:visible a:has-text('Download'), "
+                ".modal:visible button:has-text('Download'), "
+                ".modal:visible a:has-text('Download')"
+            )
+            if btn_direct.count() == 0 and btn_dl_jogo.count() > 1:
+                btn_direct = btn_dl_jogo.nth(1)
 
             if btn_direct.count() > 0:
                 dbg("Clicando em Download no modal (Direct)...")
-                btn_direct.click(timeout=5000)
+                clique_seguro(btn_direct, page, context, paginas_seguras)
                 page.wait_for_timeout(1500)
                 fechar_abas_anuncio(context, paginas_seguras)
 
+            # 3) Aguardar página /download/...
             prazo = time.time() + 20.0
             while time.time() < prazo:
                 fechar_abas_anuncio(context, paginas_seguras)
@@ -260,19 +357,29 @@ def extrair_dados_ankergames(url_alvo, headless=True):
             page.wait_for_timeout(2000)
             fechar_abas_anuncio(context, paginas_seguras)
 
-            btn_copiar = page.locator("button:has-text('Copiar link'), [role='button']:has-text('Copiar link')").first
+            # 4) Clicar em "Copiar link" se existir na tela /download/...
+            btn_copiar = page.locator(
+                "button:has-text('Copiar link'), button:has-text('Copy link'), [role='button']:has-text('Copiar link')"
+            )
             if btn_copiar.count() > 0:
                 dbg("Clicando em 'Copiar link'...")
-                btn_copiar.scroll_into_view_if_needed(timeout=4000)
-                btn_copiar.click(timeout=5000)
+                clique_seguro(btn_copiar, page, context, paginas_seguras)
                 page.wait_for_timeout(800)
                 fechar_abas_anuncio(context, paginas_seguras)
 
             link_clip = ler_clipboard(page)
-            link_final = link_clip or url_download_interceptada
-            if link_final and not url_invalida_ou_anuncio(link_final):
-                dados["links"]["direct"] = link_final
-                dbg(f"Link capturado com sucesso: {link_final}")
+            if link_clip and link_clip not in urls_capturadas:
+                urls_capturadas.insert(0, link_clip)
+
+            for extra_u in buscar_links_na_pagina(page):
+                if extra_u not in urls_capturadas:
+                    urls_capturadas.append(extra_u)
+
+            if urls_capturadas:
+                dados["links"]["direct"] = urls_capturadas[0]
+                for idx, u_alt in enumerate(urls_capturadas[1:], start=2):
+                    dados["links"][f"mirror_{idx}"] = u_alt
+                dbg(f"Links capturados: {dados['links']}")
             else:
                 dbg("Nenhum link direto capturado nesta execução.")
 
@@ -284,7 +391,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
     return dados
 
 
-def salvar_firebase(dados):
+def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
     if not dados.get("links") and not dados.get("versao") and not dados.get("tamanho"):
         print(f"⚠️ Nada útil extraído para '{id_jogo}'.", flush=True)
@@ -295,10 +402,52 @@ def salvar_firebase(dados):
     if not isinstance(atual, dict):
         atual = {}
 
-    links_finais = dict(dados.get("links") or {})
-    if not links_finais and isinstance(atual.get("links"), dict):
-        links_finais = atual.get("links")
+    links_novos = dict(dados.get("links") or {})
+    links_antigos = atual.get("links") if isinstance(atual.get("links"), dict) else {}
 
+    if modo == "atualizar":
+        # Em modo 'atualizar', só renova se já existir e o link ou versão tiver mudado
+        if not atual:
+            print(f"⏩ '{id_jogo}' não está cadastrado ainda (modo atualizar ignora novos).", flush=True)
+            return True
+
+        links_finais = dict(links_antigos)
+        mudou_link = False
+        if links_novos:
+            for k, v_novo in links_novos.items():
+                v_antigo = links_finais.get(k)
+                if v_novo and v_novo != v_antigo:
+                    links_finais[k] = v_novo
+                    mudou_link = True
+
+        versao_nova = dados.get("versao") or atual.get("versao") or ""
+        versao_antiga = atual.get("versao") or ""
+        mudou_versao = bool(versao_nova and versao_nova != versao_antiga)
+
+        if not mudou_link and not mudou_versao and not FORCE_UPDATE:
+            print(f"⏩ '{id_jogo}' sem atualização de link ou versão. Nada alterado.", flush=True)
+            return True
+
+        payload = dict(atual)
+        payload["links"] = links_finais
+        if versao_nova:
+            payload["versao"] = versao_nova
+        if dados.get("tamanho"):
+            payload["tamanho"] = dados["tamanho"]
+        if dados.get("foto"):
+            payload["foto"] = dados["foto"]
+        payload["url_origem"] = dados.get("url_origem") or atual.get("url_origem") or ""
+        payload["fonte"] = "ankergames"
+
+        ref.set(payload)
+        print(
+            f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | Links: {len(links_finais)}",
+            flush=True,
+        )
+        return True
+
+    # Modo 'novo' (ou cadastro/forçado)
+    links_finais = links_novos if links_novos else links_antigos
     payload = {
         "id": id_jogo,
         "nome": dados.get("nome") or atual.get("nome") or id_jogo,
@@ -312,7 +461,7 @@ def salvar_firebase(dados):
     }
 
     if not FORCE_UPDATE and atual == payload:
-        print(f"⏩ '{id_jogo}' sem alterações no Firebase.", flush=True)
+        print(f"⏩ '{id_jogo}' já está igual no Firebase.", flush=True)
         return True
 
     ref.set(payload)
@@ -339,10 +488,47 @@ def registrar_na_lista(url_alvo):
             f.write(url_alvo + "\n")
 
 
+def carregar_urls_para_atualizar():
+    urls = []
+    vistas = set()
+
+    if os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            for l in f:
+                u = l.strip()
+                if u and not u.startswith("#") and u not in vistas:
+                    urls.append(u)
+                    vistas.add(u)
+
+    try:
+        todos = obter_ref_firebase().get() or {}
+        if isinstance(todos, dict):
+            for _, item in todos.items():
+                if isinstance(item, dict) and item.get("fonte") == "ankergames":
+                    u = (item.get("url_origem") or "").strip()
+                    if u and u not in vistas:
+                        urls.append(u)
+                        vistas.add(u)
+    except Exception as e:
+        dbg(f"Aviso ao ler URLs do Firebase: {e}")
+
+    return urls
+
+
 if __name__ == "__main__":
     raw = sys.argv[1:]
     flags = {a for a in raw if a.startswith("--")}
     pos = [a for a in raw if not a.startswith("--")]
+
+    modo_exec = "novo"
+    for a in raw:
+        if a.startswith("--modo="):
+            modo_exec = a.split("=", 1)[1].strip().lower()
+
+    if "--atualizar" in flags:
+        modo_exec = "atualizar"
+    elif "--novo" in flags:
+        modo_exec = "novo"
 
     if "--force" in flags:
         FORCE_UPDATE = True
@@ -354,8 +540,15 @@ if __name__ == "__main__":
     if pos and pos[0].startswith("http"):
         u = pos[0].strip()
         res = extrair_dados_ankergames(u, headless=headless_exec)
-        if salvar_firebase(res):
+        if salvar_firebase(res, modo=modo_exec):
             registrar_na_lista(u)
+    elif modo_exec == "atualizar":
+        urls = carregar_urls_para_atualizar()
+        if not urls:
+            print("⚠️ Nenhuma URL encontrada para atualizar.", flush=True)
+        for u in urls:
+            res = extrair_dados_ankergames(u, headless=headless_exec)
+            salvar_firebase(res, modo="atualizar")
     elif os.path.exists(ARQUIVO_JOGOS):
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
             urls = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
@@ -363,6 +556,9 @@ if __name__ == "__main__":
             print(f"⚠️ Nenhum link em '{ARQUIVO_JOGOS}'.", flush=True)
         for u in urls:
             res = extrair_dados_ankergames(u, headless=headless_exec)
-            salvar_firebase(res)
+            salvar_firebase(res, modo="novo")
     else:
-        print("Uso: python ankergames/extrair_ankergames.py <url_do_jogo> [--headed] [--force]", flush=True)
+        print(
+            "Uso: python ankergames/extrair_ankergames.py <url_do_jogo> [--novo|--atualizar] [--headed] [--force]",
+            flush=True,
+        )
