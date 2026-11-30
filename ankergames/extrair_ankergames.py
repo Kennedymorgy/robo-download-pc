@@ -156,12 +156,16 @@ def url_invalida_ou_anuncio(url):
     return False
 
 
-def e_link_proxy_ou_arquivo(url):
-    u = (url or "").lower().strip()
+def e_link_direto_final(url):
+    """Aceita apenas links diretos reais (dlproxy / mirrors de arquivo), nunca /download/ intermediário."""
+    u = (url or "").strip()
     if url_invalida_ou_anuncio(u):
         return False
+    low = u.lower()
+    if "ankergames.net/download/" in low:
+        return False
     return any(
-        k in u
+        k in low
         for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
     )
 
@@ -344,7 +348,7 @@ def buscar_links_na_pagina(page):
         candidatos = page.evaluate(
             """() => {
                 const out = [];
-                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link], [x-data], [onclick]').forEach(el => {
+                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link], [x-data], [onclick], [wire\\:click]').forEach(el => {
                     for (const attr of ['href', 'value', 'data-url', 'data-href', 'data-link', 'x-data', 'onclick']) {
                         const v = el.getAttribute(attr);
                         if (v) out.push(v.trim());
@@ -361,7 +365,7 @@ def buscar_links_na_pagina(page):
         for c in candidatos or []:
             for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(c)):
                 c_limpo = sub.replace("&amp;", "&").strip()
-                if e_link_proxy_ou_arquivo(c_limpo) and c_limpo not in encontrados:
+                if e_link_direto_final(c_limpo) and c_limpo not in encontrados:
                     encontrados.append(c_limpo)
     except Exception as e:
         dbg(f"Erro ao extrair links do DOM: {e}")
@@ -369,7 +373,7 @@ def buscar_links_na_pagina(page):
 
 
 def ler_clipboard(page):
-    for _ in range(5):
+    for _ in range(4):
         try:
             txt = (
                 page.evaluate(
@@ -377,7 +381,7 @@ def ler_clipboard(page):
                 )
                 or ""
             ).strip()
-            if e_link_proxy_ou_arquivo(txt):
+            if e_link_direto_final(txt):
                 return txt
         except Exception:
             pass
@@ -385,34 +389,37 @@ def ler_clipboard(page):
     return ""
 
 
-def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=35):
+def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=30):
     prazo = time.time() + max_segundos
+    clicou_copiar = False
     while time.time() < prazo:
         fechar_abas_anuncio(context, paginas_seguras, perfil)
         for u_dom in buscar_links_na_pagina(page):
             if u_dom not in urls_capturadas:
                 dbg(f"[{perfil}] Link direto encontrado no DOM: {u_dom}")
                 urls_capturadas.append(u_dom)
-        if any(e_link_proxy_ou_arquivo(u) for u in urls_capturadas):
+        if any(e_link_direto_final(u) for u in urls_capturadas):
             return True
 
-        try:
-            btn_copiar = page.locator("button, a, [role='button']").filter(
-                has_text=re.compile(r"copiar link|copy link", re.I)
-            )
-            if btn_copiar.count() > 0:
-                acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
-                clip = ler_clipboard(page)
-                if clip and clip not in urls_capturadas:
-                    dbg(f"[{perfil}] Link obtido via Copiar link / clipboard: {clip}")
-                    urls_capturadas.insert(0, clip)
-                    return True
-        except Exception:
-            pass
+        if not clicou_copiar:
+            try:
+                btn_copiar = page.locator("button, a, [role='button']").filter(
+                    has_text=re.compile(r"copiar link|copy link", re.I)
+                )
+                if btn_copiar.count() > 0:
+                    clicou_copiar = True
+                    acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
+                    clip = ler_clipboard(page)
+                    if clip and clip not in urls_capturadas:
+                        dbg(f"[{perfil}] Link direto obtido via Copiar link / clipboard: {clip}")
+                        urls_capturadas.insert(0, clip)
+                        return True
+            except Exception:
+                pass
 
-        page.wait_for_timeout(900)
+        page.wait_for_timeout(1000)
 
-    return any(e_link_proxy_ou_arquivo(u) for u in urls_capturadas)
+    return any(e_link_direto_final(u) for u in urls_capturadas)
 
 
 def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
@@ -459,7 +466,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         def _on_download(dl):
             u = (dl.url or "").strip()
             dbg(f"[{perfil}] Evento de download detectado: {u}")
-            if not url_invalida_ou_anuncio(u) and u not in urls_capturadas:
+            if e_link_direto_final(u) and u not in urls_capturadas:
                 urls_capturadas.append(u)
             try:
                 dl.cancel()
@@ -474,8 +481,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
                     dbg(f"[{perfil}] Rota /download/ detectada: {u}")
                     urls_download_rota.append(u)
-                if e_link_proxy_ou_arquivo(u) and u not in urls_capturadas:
-                    dbg(f"[{perfil}] Requisição de arquivo/proxy detectada: {u}")
+                if e_link_direto_final(u) and u not in urls_capturadas:
+                    dbg(f"[{perfil}] Requisição de link direto detectada: {u}")
                     urls_capturadas.append(u)
             except Exception:
                 pass
@@ -505,26 +512,22 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                         ):
                             full_dl = urljoin(url_alvo, m.replace("\\/", "/"))
                             if full_dl not in urls_download_rota:
-                                dbg(f"[{perfil}] URL /download/ encontrada na resposta: {full_dl}")
                                 urls_download_rota.append(full_dl)
                         for m in re.findall(r"https?://[^\"'\\\s<>]+dlproxy[^\"'\\\s<>]+", corpo_resp):
                             limpo_dl = m.replace("\\/", "/").strip()
-                            if e_link_proxy_ou_arquivo(limpo_dl) and limpo_dl not in urls_capturadas:
+                            if e_link_direto_final(limpo_dl) and limpo_dl not in urls_capturadas:
                                 dbg(f"[{perfil}] URL dlproxy encontrada na resposta: {limpo_dl}")
                                 urls_capturadas.append(limpo_dl)
                     except Exception:
                         pass
 
                 for cand in (u, loc):
-                    if cand and not url_invalida_ou_anuncio(cand):
-                        if (
-                            "attachment" in cd
-                            or e_link_proxy_ou_arquivo(cand)
-                            or "octet-stream" in ct
+                    if cand and e_link_direto_final(cand) and cand not in urls_capturadas:
+                        if "attachment" in cd or "dlproxy" in cand.lower() or "octet-stream" in ct or any(
+                            ext in cand.lower() for ext in (".zip", ".rar", ".7z", ".iso", "token=")
                         ):
-                            if cand not in urls_capturadas:
-                                dbg(f"[{perfil}] Resposta/Redirect de arquivo/proxy detectado: {cand}")
-                                urls_capturadas.append(cand)
+                            dbg(f"[{perfil}] Resposta/Redirect direto detectado: {cand}")
+                            urls_capturadas.append(cand)
             except Exception:
                 pass
 
@@ -589,22 +592,19 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25)
-            aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=35)
+            aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=30)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
-            links_reais = [u for u in urls_capturadas if e_link_proxy_ou_arquivo(u)]
+            links_reais = [u for u in urls_capturadas if e_link_direto_final(u)]
             if links_reais:
                 dados["links"]["direct"] = links_reais[0]
                 for idx, u_alt in enumerate(links_reais[1:], start=2):
                     dados["links"][f"mirror_{idx}"] = u_alt
-                dbg(f"[{perfil}] Links reais capturados: {dados['links']}")
-            elif "/download/" in (page.url or ""):
-                dados["links"]["download_page"] = page.url.strip()
-                dbg(f"[{perfil}] Nenhum dlproxy final encontrado ainda; guardou rota /download/ em 'download_page'.")
+                dbg(f"[{perfil}] Links diretos capturados: {dados['links']}")
             elif bloqueio_cf[0]:
                 dbg(f"[{perfil}] Bloqueado pela verificação Cloudflare (403) neste ambiente/IP.")
             else:
-                dbg(f"[{perfil}] Nenhum link direto capturado nesta execução.")
+                dbg(f"[{perfil}] Nenhum link direto (dlproxy/arquivo) capturado nesta execução; nada gravado para evitar tela intermediária.")
 
         except Exception as e:
             print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
@@ -621,16 +621,18 @@ def extrair_dados_ankergames(url_alvo, headless=False, perfis=("desktop", "mobil
         for perfil in perfis:
             res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
             ultimo_resultado = res
-            links_res = res.get("links") or {}
-            if any("dlproxy" in v.lower() or k == "direct" for k, v in links_res.items()):
+            if res.get("links"):
                 return res
     return ultimo_resultado
 
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    if not dados.get("links"):
-        print(f"⚠️ Nenhum link capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+    links_novos = {
+        k: v for k, v in (dados.get("links") or {}).items() if e_link_direto_final(v)
+    }
+    if not links_novos:
+        print(f"⚠️ Nenhum link direto capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
     ref = obter_ref_firebase(id_jogo)
@@ -638,8 +640,11 @@ def salvar_firebase(dados, modo="novo"):
     if not isinstance(atual, dict):
         atual = {}
 
-    links_novos = dict(dados.get("links") or {})
-    links_antigos = atual.get("links") if isinstance(atual.get("links"), dict) else {}
+    links_antigos = {
+        k: v
+        for k, v in (atual.get("links") or {}).items()
+        if isinstance(atual.get("links"), dict) and e_link_direto_final(v)
+    }
 
     if modo == "atualizar":
         if not atual:
