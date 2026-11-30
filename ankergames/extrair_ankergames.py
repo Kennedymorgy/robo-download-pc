@@ -4,7 +4,7 @@ import sys
 import json
 import time
 import random
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, quote
 import firebase_admin
 from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
@@ -19,7 +19,6 @@ FIREBASE_DB_URL = (
     or "https://k404repacks-pc-default-rtdb.firebaseio.com"
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
-PROXY_SERVER = (os.environ.get("PROXY_SERVER") or "").strip()
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
 HEADLESS_MODE = os.environ.get("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
@@ -49,6 +48,44 @@ DOMINIOS_IGNORADOS = (
 def dbg(msg):
     if DEBUG_MODE:
         print(f"   [DEBUG] {msg}", flush=True)
+
+
+def normalizar_proxy(valor_bruto):
+    bruto = (valor_bruto or "").strip()
+    if not bruto:
+        return None
+
+    if "://" in bruto:
+        parsed = urlparse(bruto)
+        host = parsed.hostname
+        port = parsed.port
+        scheme = parsed.scheme or "http"
+        if not host or not port:
+            return None
+        cfg = {"server": f"{scheme}://{host}:{port}"}
+        if parsed.username:
+            cfg["username"] = parsed.username
+        if parsed.password:
+            cfg["password"] = parsed.password
+        return cfg
+
+    partes = bruto.split(":")
+    if len(partes) == 4:
+        host, port, user, password = partes
+        return {
+            "server": f"http://{host.strip()}:{port.strip()}",
+            "username": user.strip(),
+            "password": password.strip(),
+        }
+    if len(partes) == 2:
+        host, port = partes
+        return {"server": f"http://{host.strip()}:{port.strip()}"}
+
+    return None
+
+
+PROXY_RAW = os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or ""
+PROXY_CONFIG = normalizar_proxy(PROXY_RAW)
 
 
 def obter_ref_firebase(caminho=""):
@@ -375,8 +412,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 "--disable-dev-shm-usage",
             ],
         }
-        if PROXY_SERVER:
-            launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+        if PROXY_CONFIG:
+            launch_kwargs["proxy"] = PROXY_CONFIG
+            dbg(f"[{perfil}] Proxy ativo: {PROXY_CONFIG.get('server')} (auth={bool(PROXY_CONFIG.get('username'))})")
+        elif PROXY_RAW:
+            dbg(f"[{perfil}] Aviso: formato de proxy não reconhecido em PROXY_SERVER.")
 
         browser = p.chromium.launch(**launch_kwargs)
         context = criar_contexto_ankergames(browser, perfil=perfil, url_referencia=url_alvo)
@@ -425,13 +465,13 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
-                if "ankergames.net" in u and resp.status in (200, 201, 302, 403, 419, 422, 429):
+                if "ankergames.net" in u and resp.status in (200, 201, 302, 403, 407, 419, 422, 429):
                     try:
                         corpo_resp = resp.text() or ""
                         if "just a moment" in corpo_resp.lower() and resp.status == 403:
                             bloqueio_cf[0] = True
                             dbg(f"[{perfil}] Desafio Cloudflare (403 Just a moment...) em {u}")
-                        elif resp.status == 403 or "generate-download-url" in u:
+                        elif resp.status in (403, 407) or "generate-download-url" in u:
                             dbg(f"[{perfil}] Corpo ({resp.status}) de {u}: {corpo_resp[:220]}")
                         for m in re.findall(
                             r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
