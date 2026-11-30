@@ -346,9 +346,9 @@ def buscar_links_na_pagina(page):
     encontrados = []
     try:
         candidatos = page.evaluate(
-            """() => {
+            r"""() => {
                 const out = [];
-                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link], [x-data], [onclick], [wire\\:click]').forEach(el => {
+                document.querySelectorAll('a[href], input[value], [data-url], [data-href], [data-link], [x-data], [onclick], [wire\:click]').forEach(el => {
                     for (const attr of ['href', 'value', 'data-url', 'data-href', 'data-link', 'x-data', 'onclick']) {
                         const v = el.getAttribute(attr);
                         if (v) out.push(v.trim());
@@ -357,7 +357,7 @@ def buscar_links_na_pagina(page):
                     if (txt.startsWith('http')) out.push(txt);
                 });
                 const html = document.documentElement.innerHTML || '';
-                const matches = html.match(/https?:\\/\\/[^"'\\s<>\\\\]+/g) || [];
+                const matches = html.match(/https?:\/\/[^\s"'<>\\]+/g) || [];
                 for (const m of matches) out.push(m);
                 return out;
             }"""
@@ -389,7 +389,7 @@ def ler_clipboard(page):
     return ""
 
 
-def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=30):
+def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=35):
     prazo = time.time() + max_segundos
     clicou_copiar = False
     while time.time() < prazo:
@@ -592,7 +592,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=25)
-            aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=30)
+            aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=35)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
             links_reais = [u for u in urls_capturadas if e_link_direto_final(u)]
