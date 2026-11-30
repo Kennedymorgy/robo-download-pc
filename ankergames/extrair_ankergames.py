@@ -47,35 +47,75 @@ HOOK_COPIA_JS = """() => {
     window.__CAPTURED_LINKS__ = window.__CAPTURED_LINKS__ || [];
     const pushLink = (val) => {
         if (!val) return;
-        const matches = String(val).match(/https?:\\/\\/[^\\s"'<>\\\\]+/g) || [String(val).trim()];
+        const raw = String(val);
+        const matches = raw.match(/https?:\\/\\/[^\\s"'<>\\\\]+/g) || [];
         for (const m of matches) {
             const clean = m.replace(/&amp;/g, '&').trim();
             if (clean.startsWith('http') && !window.__CAPTURED_LINKS__.includes(clean)) {
                 window.__CAPTURED_LINKS__.push(clean);
             }
         }
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('http') && !window.__CAPTURED_LINKS__.includes(trimmed)) {
+            window.__CAPTURED_LINKS__.push(trimmed);
+        }
     };
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
-        navigator.clipboard.writeText = async (text) => {
-            pushLink(text);
-            try { return await origWriteText(text); } catch (e) { return undefined; }
-        };
-    }
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+            navigator.clipboard.writeText = async (text) => {
+                pushLink(text);
+                try { return await origWriteText(text); } catch (e) { return undefined; }
+            };
+        }
+    } catch (_) {}
 
-    const origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
-    if (origExecCommand) {
-        document.execCommand = (cmd, showUI, value) => {
-            if (String(cmd).toLowerCase() === 'copy') {
-                const sel = window.getSelection ? String(window.getSelection()) : '';
-                pushLink(sel);
-                const active = document.activeElement;
-                if (active && ('value' in active)) pushLink(active.value);
-            }
-            return origExecCommand(cmd, showUI, value);
-        };
-    }
+    try {
+        if (navigator.clipboard && navigator.clipboard.write) {
+            const origWrite = navigator.clipboard.write.bind(navigator.clipboard);
+            navigator.clipboard.write = async (items) => {
+                try {
+                    if (Array.isArray(items)) {
+                        for (const item of items) {
+                            if (item && typeof item.getType === 'function') {
+                                const types = item.types || ['text/plain'];
+                                for (const t of types) {
+                                    if (String(t).includes('text')) {
+                                        const blob = await item.getType(t);
+                                        const txt = await blob.text();
+                                        pushLink(txt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_) {}
+                try { return await origWrite(items); } catch (e) { return undefined; }
+            };
+        }
+    } catch (_) {}
+
+    try {
+        const origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
+        if (origExecCommand) {
+            document.execCommand = (cmd, showUI, value) => {
+                if (String(cmd).toLowerCase() === 'copy') {
+                    pushLink(value);
+                    const sel = window.getSelection ? String(window.getSelection()) : '';
+                    pushLink(sel);
+                    const active = document.activeElement;
+                    if (active && ('value' in active)) pushLink(active.value);
+                    if (active && active.getAttribute) {
+                        for (const a of ['data-url', 'data-href', 'data-link', 'data-copy', 'data-clipboard-text', 'href', 'value']) {
+                            pushLink(active.getAttribute(a));
+                        }
+                    }
+                }
+                return origExecCommand(cmd, showUI, value);
+            };
+        }
+    } catch (_) {}
 
     document.addEventListener('copy', (e) => {
         try {
@@ -235,7 +275,7 @@ def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https:/
         "Referer": url_referencia,
     }
     if perfil == "mobile":
-        return browser.new_context(
+        ctx = browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Linux; Android 14; SM-A256E) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -251,20 +291,25 @@ def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https:/
             accept_downloads=True,
             permissions=["clipboard-read", "clipboard-write"],
         )
-
-    return browser.new_context(
-        user_agent=(
-            "Mozilla/5.0 (X11; Linux x86_64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/130.0.0.0 Safari/537.36"
-        ),
-        viewport={"width": 1366, "height": 768},
-        locale="pt-PT",
-        timezone_id="Africa/Maputo",
-        extra_http_headers=base_headers,
-        accept_downloads=True,
-        permissions=["clipboard-read", "clipboard-write"],
-    )
+    else:
+        ctx = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/130.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1366, "height": 768},
+            locale="pt-PT",
+            timezone_id="Africa/Maputo",
+            extra_http_headers=base_headers,
+            accept_downloads=True,
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+    try:
+        ctx.add_init_script(HOOK_COPIA_JS)
+    except Exception:
+        pass
+    return ctx
 
 
 def instalar_hooks_pagina(page):
@@ -399,6 +444,7 @@ def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rot
 
 def buscar_links_na_pagina(page):
     encontrados = []
+    pistas_debug = []
     try:
         candidatos = page.evaluate(
             """() => {
@@ -406,20 +452,22 @@ def buscar_links_na_pagina(page):
                 if (Array.isArray(window.__CAPTURED_LINKS__)) {
                     for (const item of window.__CAPTURED_LINKS__) out.push(String(item));
                 }
-                const all = document.querySelectorAll('a, button, input, textarea, div, span');
+                const all = document.querySelectorAll('a, button, input, textarea, div, span, script');
                 for (let i = 0; i < all.length; i++) {
                     const el = all[i];
                     if (el.attributes) {
                         for (let j = 0; j < el.attributes.length; j++) {
                             const attr = el.attributes[j];
-                            if (attr && attr.value && attr.value.includes('http')) {
+                            if (attr && attr.value && (attr.value.includes('http') || attr.value.includes('tunnel') || attr.value.includes('dlproxy'))) {
                                 out.push(String(attr.value).trim());
                             }
                         }
                     }
                     if ('value' in el && el.value) out.push(String(el.value).trim());
                     const txt = (el.innerText || el.textContent || '').trim();
-                    if (txt.includes('http')) out.push(txt);
+                    if (txt && (txt.includes('http') || txt.includes('tunnel') || txt.includes('dlproxy'))) {
+                        out.push(txt.slice(0, 1200));
+                    }
                 }
                 const html = document.documentElement ? document.documentElement.outerHTML : '';
                 if (html) out.push(html);
@@ -429,11 +477,14 @@ def buscar_links_na_pagina(page):
         for c in candidatos or []:
             for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(c)):
                 c_limpo = sub.replace("&amp;", "&").strip()
+                if not url_invalida_ou_anuncio(c_limpo) and "ankergames.net" not in c_limpo.lower():
+                    if c_limpo not in pistas_debug:
+                        pistas_debug.append(c_limpo[:140])
                 if e_link_direto_final(c_limpo) and c_limpo not in encontrados:
                     encontrados.append(c_limpo)
     except Exception as e:
         dbg(f"Erro ao extrair links do DOM: {e}")
-    return encontrados
+    return encontrados, pistas_debug
 
 
 def ler_clipboard(page):
@@ -465,9 +516,13 @@ def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_captu
     instalar_hooks_pagina(page)
     prazo = time.time() + max_segundos
     clicou_copiar = False
+    ultimas_pistas = []
     while time.time() < prazo:
         fechar_abas_anuncio(context, paginas_seguras, perfil)
-        for u_dom in buscar_links_na_pagina(page):
+        u_dom_list, pistas = buscar_links_na_pagina(page)
+        if pistas:
+            ultimas_pistas = pistas
+        for u_dom in u_dom_list:
             if u_dom not in urls_capturadas:
                 dbg(f"[{perfil}] Link direto encontrado no DOM/Hook: {u_dom}")
                 urls_capturadas.append(u_dom)
@@ -490,7 +545,10 @@ def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_captu
                     pos_clique_copiar[0] = True
                     acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
                     page.wait_for_timeout(1500)
-                    for u_pos in buscar_links_na_pagina(page):
+                    u_pos_list, pistas_pos = buscar_links_na_pagina(page)
+                    if pistas_pos:
+                        ultimas_pistas = pistas_pos
+                    for u_pos in u_pos_list:
                         if u_pos not in urls_capturadas:
                             dbg(f"[{perfil}] Link direto após Copiar link: {u_pos}")
                             urls_capturadas.insert(0, u_pos)
@@ -508,6 +566,8 @@ def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_captu
     try:
         resumo = re.sub(r"\s+", " ", (page.inner_text("body") or "")).strip()[:240]
         dbg(f"[{perfil}] Resumo da tela final: {resumo}")
+        if ultimas_pistas:
+            dbg(f"[{perfil}] Pistas externas no DOM: {ultimas_pistas[:5]}")
     except Exception:
         pass
 
