@@ -43,6 +43,51 @@ DOMINIOS_IGNORADOS = (
     "javascript:",
 )
 
+HOOK_COPIA_JS = """() => {
+    window.__CAPTURED_LINKS__ = window.__CAPTURED_LINKS__ || [];
+    const pushLink = (val) => {
+        if (!val) return;
+        const matches = String(val).match(/https?:\\/\\/[^\\s"'<>\\\\]+/g) || [String(val).trim()];
+        for (const m of matches) {
+            const clean = m.replace(/&amp;/g, '&').trim();
+            if (clean.startsWith('http') && !window.__CAPTURED_LINKS__.includes(clean)) {
+                window.__CAPTURED_LINKS__.push(clean);
+            }
+        }
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        const origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+        navigator.clipboard.writeText = async (text) => {
+            pushLink(text);
+            try { return await origWriteText(text); } catch (e) { return undefined; }
+        };
+    }
+
+    const origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
+    if (origExecCommand) {
+        document.execCommand = (cmd, showUI, value) => {
+            if (String(cmd).toLowerCase() === 'copy') {
+                const sel = window.getSelection ? String(window.getSelection()) : '';
+                pushLink(sel);
+                const active = document.activeElement;
+                if (active && ('value' in active)) pushLink(active.value);
+            }
+            return origExecCommand(cmd, showUI, value);
+        };
+    }
+
+    document.addEventListener('copy', (e) => {
+        try {
+            const sel = window.getSelection ? String(window.getSelection()) : '';
+            pushLink(sel);
+            if (e.clipboardData && e.clipboardData.getData) {
+                pushLink(e.clipboardData.getData('text/plain'));
+            }
+        } catch (_) {}
+    }, true);
+}"""
+
 
 def dbg(msg):
     if DEBUG_MODE:
@@ -223,6 +268,17 @@ def criar_contexto_ankergames(browser, perfil="desktop", url_referencia="https:/
     )
 
 
+def instalar_hooks_pagina(page):
+    try:
+        page.add_init_script(HOOK_COPIA_JS)
+    except Exception:
+        pass
+    try:
+        page.evaluate(HOOK_COPIA_JS)
+    except Exception:
+        pass
+
+
 def aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=55):
     prazo = time.time() + max_segundos
     while time.time() < prazo:
@@ -348,14 +404,18 @@ def buscar_links_na_pagina(page):
         candidatos = page.evaluate(
             """() => {
                 const out = [];
+                if (Array.isArray(window.__CAPTURED_LINKS__)) {
+                    for (const item of window.__CAPTURED_LINKS__) out.push(String(item));
+                }
                 const attrs = ['href', 'value', 'data-url', 'data-href', 'data-link', 'data-copy', 'x-data', 'onclick'];
-                const all = document.querySelectorAll('a, button, input, div, span');
+                const all = document.querySelectorAll('a, button, input, textarea, div, span');
                 for (let i = 0; i < all.length; i++) {
                     const el = all[i];
                     for (let j = 0; j < attrs.length; j++) {
                         const v = el.getAttribute(attrs[j]);
                         if (v) out.push(String(v).trim());
                     }
+                    if ('value' in el && el.value) out.push(String(el.value).trim());
                     const txt = (el.innerText || el.textContent || '').trim();
                     if (txt.includes('http')) out.push(txt);
                 }
@@ -375,7 +435,7 @@ def buscar_links_na_pagina(page):
 
 
 def ler_clipboard(page):
-    for _ in range(4):
+    for _ in range(3):
         try:
             txt = (
                 page.evaluate(
@@ -387,7 +447,7 @@ def ler_clipboard(page):
                 return txt
         except Exception:
             pass
-        page.wait_for_timeout(250)
+        page.wait_for_timeout(200)
     return ""
 
 
@@ -403,13 +463,14 @@ def contagem_regressiva_ativa(page):
 
 
 def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=65):
+    instalar_hooks_pagina(page)
     prazo = time.time() + max_segundos
     clicou_copiar = False
     while time.time() < prazo:
         fechar_abas_anuncio(context, paginas_seguras, perfil)
         for u_dom in buscar_links_na_pagina(page):
             if u_dom not in urls_capturadas:
-                dbg(f"[{perfil}] Link direto encontrado no DOM: {u_dom}")
+                dbg(f"[{perfil}] Link direto encontrado no DOM/Hook: {u_dom}")
                 urls_capturadas.append(u_dom)
         if any(e_link_direto_final(u) for u in urls_capturadas):
             return True
@@ -429,15 +490,27 @@ def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_captu
                     if not clicou_copiar:
                         clicou_copiar = True
                         acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
+                        page.wait_for_timeout(600)
+                    for u_pos in buscar_links_na_pagina(page):
+                        if u_pos not in urls_capturadas:
+                            dbg(f"[{perfil}] Link direto após Copiar link: {u_pos}")
+                            urls_capturadas.insert(0, u_pos)
+                            return True
                     clip2 = ler_clipboard(page)
                     if clip2 and clip2 not in urls_capturadas:
-                        dbg(f"[{perfil}] Link direto obtido via Copiar link: {clip2}")
+                        dbg(f"[{perfil}] Link direto obtido via clipboard pós-cópia: {clip2}")
                         urls_capturadas.insert(0, clip2)
                         return True
             except Exception:
                 pass
 
         page.wait_for_timeout(1000)
+
+    try:
+        resumo = re.sub(r"\s+", " ", (page.inner_text("body") or "")).strip()[:240]
+        dbg(f"[{perfil}] Resumo da tela final: {resumo}")
+    except Exception:
+        pass
 
     return any(e_link_direto_final(u) for u in urls_capturadas)
 
@@ -480,6 +553,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         page = context.new_page()
         if stealth_sync:
             stealth_sync(page)
+        instalar_hooks_pagina(page)
 
         paginas_seguras = {page}
 
@@ -558,6 +632,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         try:
             dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
+            instalar_hooks_pagina(page)
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=55)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
             simular_leitura_humana(page, perfil)
@@ -609,6 +684,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 except Exception as e:
                     dbg(f"[{perfil}] Aviso ao navegar para {alvo_dl}: {e}")
 
+            instalar_hooks_pagina(page)
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=55)
