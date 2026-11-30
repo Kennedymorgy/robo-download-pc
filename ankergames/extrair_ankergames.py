@@ -39,6 +39,7 @@ DOMINIOS_IGNORADOS = (
     "discord.com",
     "store.steampowered.com",
     "cdn-cgi",
+    "challenges.cloudflare.com",
     "javascript:",
 )
 
@@ -128,15 +129,16 @@ def clique_fisico(locator, page, context, paginas_seguras, rotulo="elemento"):
     alvo = locator.first
     try:
         alvo.scroll_into_view_if_needed(timeout=5000)
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(250)
     except Exception:
         pass
 
     box = alvo.bounding_box()
     if not box:
-        dbg(f"Sem bounding_box para '{rotulo}', tentando clique padrão...")
         try:
-            alvo.click(timeout=5000)
+            alvo.evaluate("el => el.click()")
+            page.wait_for_timeout(600)
+            fechar_abas_anuncio(context, paginas_seguras)
             return True
         except Exception as e:
             dbg(f"Falha ao clicar em '{rotulo}': {e}")
@@ -151,7 +153,7 @@ def clique_fisico(locator, page, context, paginas_seguras, rotulo="elemento"):
     page.wait_for_timeout(800)
 
     if fechar_abas_anuncio(context, paginas_seguras):
-        dbg(f"Anúncio aberto ao clicar em '{rotulo}' foi fechado; repetindo clique físico...")
+        dbg(f"Anúncio fechado após clique em '{rotulo}'; repetindo clique...")
         page.bring_to_front()
         page.wait_for_timeout(400)
         box2 = alvo.bounding_box() or box
@@ -180,6 +182,23 @@ def modal_download_visivel(page):
     return False
 
 
+def aguardar_download_pronto(page, context, paginas_seguras, max_segundos=25):
+    prazo = time.time() + max_segundos
+    while time.time() < prazo:
+        fechar_abas_anuncio(context, paginas_seguras)
+        try:
+            corpo = (page.inner_text("body") or "").lower()
+            tem_copiar = page.locator("button, a, [role='button']").filter(
+                has_text=re.compile(r"copiar link|copy link", re.I)
+            ).count() > 0
+            if tem_copiar or ("ready!" in corpo and "verificando..." not in corpo):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(700)
+    return False
+
+
 def buscar_links_na_pagina(page):
     encontrados = []
     try:
@@ -205,7 +224,7 @@ def buscar_links_na_pagina(page):
             if not url_invalida_ou_anuncio(c_limpo):
                 if any(
                     k in c_limpo.lower()
-                    for k in ("dlproxy", "datanodes", "/download/", ".zip", ".rar", ".7z", ".iso", "token=", "expires=")
+                    for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso", "token=")
                 ):
                     if c_limpo not in encontrados:
                         encontrados.append(c_limpo)
@@ -215,7 +234,7 @@ def buscar_links_na_pagina(page):
 
 
 def ler_clipboard(page):
-    for _ in range(3):
+    for _ in range(4):
         try:
             txt = (
                 page.evaluate(
@@ -281,11 +300,11 @@ def extrair_dados_ankergames(url_alvo, headless=True):
         def _on_request(req):
             try:
                 u = (req.url or "").strip()
-                if "/download/" in u and u not in urls_download_rota:
+                if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
                     dbg(f"Rota /download/ detectada: {u}")
                     urls_download_rota.append(u)
                 if not url_invalida_ou_anuncio(u):
-                    if any(k in u.lower() for k in ("dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso")):
+                    if any(k in u.lower() for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso")):
                         if u not in urls_capturadas:
                             dbg(f"Requisição de arquivo detectada: {u}")
                             urls_capturadas.append(u)
@@ -302,7 +321,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
-                if "ankergames.net" in u and ("livewire" in u or resp.status in (200, 201, 302)):
+                if "ankergames.net" in u and resp.status in (200, 201, 302):
                     try:
                         corpo_resp = resp.text() or ""
                         for m in re.findall(
@@ -376,29 +395,36 @@ def extrair_dados_ankergames(url_alvo, headless=True):
 
             clique_fisico(btn_direct, page, context, paginas_seguras, "Download Direct no modal")
 
-            # 3) Aguardar redirecionamento para /download/...
-            prazo = time.time() + 20.0
+            prazo = time.time() + 18.0
             while time.time() < prazo:
                 fechar_abas_anuncio(context, paginas_seguras)
                 if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
                     break
                 page.wait_for_timeout(500)
 
+            if "/download/" not in (page.url or "") and btn_direct.count() > 0:
+                try:
+                    btn_direct.first.evaluate("el => el.click()")
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+
             if "/download/" not in (page.url or "") and urls_download_rota:
                 alvo_dl = urls_download_rota[0]
                 dbg(f"Navegando diretamente para rota de download: {alvo_dl}")
                 try:
                     page.goto(alvo_dl, wait_until="domcontentloaded", timeout=30000)
-                    page.wait_for_timeout(2000)
                     fechar_abas_anuncio(context, paginas_seguras)
                 except Exception as e:
                     dbg(f"Aviso ao navegar para {alvo_dl}: {e}")
 
             dbg(f"URL atual após modal: {page.url}")
-            page.wait_for_timeout(2500)
+
+            # 3) Aguardar verificação da Cloudflare / liberação da tela de download
+            aguardar_download_pronto(page, context, paginas_seguras, max_segundos=25)
             fechar_abas_anuncio(context, paginas_seguras)
 
-            # 4) Clicar fisicamente em "Copiar link" se disponível e capturar links
+            # 4) Clicar em "Copiar link" e capturar links
             btn_copiar = page.locator("button, a, [role='button']").filter(
                 has_text=re.compile(r"copiar link|copy link", re.I)
             )
