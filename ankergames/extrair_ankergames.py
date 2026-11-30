@@ -121,7 +121,35 @@ def fechar_abas_anuncio(context, paginas_seguras):
     return fechou
 
 
-def clique_fisico(locator, page, context, paginas_seguras, rotulo="elemento"):
+def criar_contexto_ankergames(browser, perfil="desktop"):
+    if perfil == "mobile":
+        return browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Linux; Android 14; SM-A256E) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0.0.0 Mobile Safari/537.36"
+            ),
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2.625,
+            is_mobile=True,
+            has_touch=True,
+            accept_downloads=True,
+            permissions=["clipboard-read", "clipboard-write"],
+        )
+
+    return browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1366, "height": 768},
+        accept_downloads=True,
+        permissions=["clipboard-read", "clipboard-write"],
+    )
+
+
+def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", rotulo="elemento"):
     if locator.count() == 0:
         dbg(f"Elemento '{rotulo}' não encontrado.")
         return False
@@ -137,31 +165,45 @@ def clique_fisico(locator, page, context, paginas_seguras, rotulo="elemento"):
     if not box:
         try:
             alvo.evaluate("el => el.click()")
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(700)
             fechar_abas_anuncio(context, paginas_seguras)
             return True
         except Exception as e:
-            dbg(f"Falha ao clicar em '{rotulo}': {e}")
+            dbg(f"Falha ao acionar '{rotulo}': {e}")
             return False
 
     cx = box["x"] + box["width"] / 2.0
     cy = box["y"] + box["height"] / 2.0
-    dbg(f"Movendo mouse para ({cx:.1f}, {cy:.1f}) e clicando em '{rotulo}'...")
-    page.mouse.move(cx, cy, steps=8)
-    page.wait_for_timeout(150)
-    page.mouse.click(cx, cy)
+    dbg(f"[{perfil}] Interagindo em ({cx:.1f}, {cy:.1f}) em '{rotulo}'...")
+
+    if perfil == "mobile":
+        try:
+            page.touchscreen.tap(cx, cy)
+        except Exception:
+            page.mouse.click(cx, cy)
+    else:
+        page.mouse.move(cx, cy, steps=8)
+        page.wait_for_timeout(150)
+        page.mouse.click(cx, cy)
+
     page.wait_for_timeout(800)
 
     if fechar_abas_anuncio(context, paginas_seguras):
-        dbg(f"Anúncio fechado após clique em '{rotulo}'; repetindo clique...")
+        dbg(f"[{perfil}] Anúncio fechado após ação em '{rotulo}'; repetindo...")
         page.bring_to_front()
         page.wait_for_timeout(400)
         box2 = alvo.bounding_box() or box
         cx2 = box2["x"] + box2["width"] / 2.0
         cy2 = box2["y"] + box2["height"] / 2.0
-        page.mouse.move(cx2, cy2, steps=8)
-        page.wait_for_timeout(150)
-        page.mouse.click(cx2, cy2)
+        if perfil == "mobile":
+            try:
+                page.touchscreen.tap(cx2, cy2)
+            except Exception:
+                page.mouse.click(cx2, cy2)
+        else:
+            page.mouse.move(cx2, cy2, steps=8)
+            page.wait_for_timeout(150)
+            page.mouse.click(cx2, cy2)
         page.wait_for_timeout(800)
         fechar_abas_anuncio(context, paginas_seguras)
 
@@ -250,7 +292,7 @@ def ler_clipboard(page):
     return ""
 
 
-def extrair_dados_ankergames(url_alvo, headless=True):
+def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
     id_jogo = gerar_id_jogo(url_alvo)
     dados = {
         "id": id_jogo,
@@ -271,16 +313,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
             headless=headless,
             args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
         )
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/126.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1366, "height": 768},
-            accept_downloads=True,
-            permissions=["clipboard-read", "clipboard-write"],
-        )
+        context = criar_contexto_ankergames(browser, perfil=perfil)
         page = context.new_page()
         if stealth_sync:
             stealth_sync(page)
@@ -289,7 +322,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
 
         def _on_download(dl):
             u = (dl.url or "").strip()
-            dbg(f"Evento de download detectado: {u}")
+            dbg(f"[{perfil}] Evento de download detectado: {u}")
             if u and not url_invalida_ou_anuncio(u) and u not in urls_capturadas:
                 urls_capturadas.append(u)
             try:
@@ -301,12 +334,12 @@ def extrair_dados_ankergames(url_alvo, headless=True):
             try:
                 u = (req.url or "").strip()
                 if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
-                    dbg(f"Rota /download/ detectada: {u}")
+                    dbg(f"[{perfil}] Rota /download/ detectada: {u}")
                     urls_download_rota.append(u)
                 if not url_invalida_ou_anuncio(u):
                     if any(k in u.lower() for k in ("dlproxy.uk", "dlproxy", "datanodes", ".zip", ".rar", ".7z", ".iso")):
                         if u not in urls_capturadas:
-                            dbg(f"Requisição de arquivo detectada: {u}")
+                            dbg(f"[{perfil}] Requisição de arquivo detectada: {u}")
                             urls_capturadas.append(u)
             except Exception:
                 pass
@@ -330,7 +363,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                         ):
                             full_dl = urljoin(url_alvo, m.replace("\\/", "/"))
                             if full_dl not in urls_download_rota:
-                                dbg(f"URL /download/ encontrada na resposta: {full_dl}")
+                                dbg(f"[{perfil}] URL /download/ encontrada na resposta: {full_dl}")
                                 urls_download_rota.append(full_dl)
                     except Exception:
                         pass
@@ -345,7 +378,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                             or "octet-stream" in ct
                         ):
                             if cand not in urls_capturadas:
-                                dbg(f"Resposta/Redirect de arquivo detectado: {cand}")
+                                dbg(f"[{perfil}] Resposta/Redirect de arquivo detectado: {cand}")
                                 urls_capturadas.append(cand)
             except Exception:
                 pass
@@ -355,7 +388,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
         page.on("response", _on_response)
 
         try:
-            dbg(f"Abrindo página do jogo: {url_alvo}")
+            dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
             fechar_abas_anuncio(context, paginas_seguras)
             page.wait_for_timeout(2000)
@@ -376,24 +409,22 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 if foto:
                     dados["foto"] = urljoin(url_alvo, foto)
 
-            dbg(f"Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
+            dbg(f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
 
-            # 1) Clicar fisicamente no botão Download da página do jogo
             btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')")
-            clique_fisico(btn_dl_jogo, page, context, paginas_seguras, "Download na página")
+            acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página")
 
             if not modal_download_visivel(page):
                 page.wait_for_timeout(700)
                 fechar_abas_anuncio(context, paginas_seguras)
-                clique_fisico(btn_dl_jogo, page, context, paginas_seguras, "Download na página (2ª tentativa)")
+                acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página (2ª tentativa)")
 
-            # 2) Clicar fisicamente no botão Download do Direct dentro do modal
             dialog = page.get_by_role("dialog")
             btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I))
             if btn_direct.count() == 0:
                 btn_direct = page.locator("a[href='#'][type='submit'], a:has-text('Download')").last
 
-            clique_fisico(btn_direct, page, context, paginas_seguras, "Download Direct no modal")
+            acionar_elemento(btn_direct, page, context, paginas_seguras, perfil, "Download Direct no modal")
 
             prazo = time.time() + 18.0
             while time.time() < prazo:
@@ -411,25 +442,23 @@ def extrair_dados_ankergames(url_alvo, headless=True):
 
             if "/download/" not in (page.url or "") and urls_download_rota:
                 alvo_dl = urls_download_rota[0]
-                dbg(f"Navegando diretamente para rota de download: {alvo_dl}")
+                dbg(f"[{perfil}] Navegando diretamente para rota de download: {alvo_dl}")
                 try:
                     page.goto(alvo_dl, wait_until="domcontentloaded", timeout=30000)
                     fechar_abas_anuncio(context, paginas_seguras)
                 except Exception as e:
-                    dbg(f"Aviso ao navegar para {alvo_dl}: {e}")
+                    dbg(f"[{perfil}] Aviso ao navegar para {alvo_dl}: {e}")
 
-            dbg(f"URL atual após modal: {page.url}")
+            dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
-            # 3) Aguardar verificação da Cloudflare / liberação da tela de download
             aguardar_download_pronto(page, context, paginas_seguras, max_segundos=25)
             fechar_abas_anuncio(context, paginas_seguras)
 
-            # 4) Clicar em "Copiar link" e capturar links
             btn_copiar = page.locator("button, a, [role='button']").filter(
                 has_text=re.compile(r"copiar link|copy link", re.I)
             )
             if btn_copiar.count() > 0:
-                clique_fisico(btn_copiar, page, context, paginas_seguras, "Copiar link")
+                acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
 
             link_clip = ler_clipboard(page)
             if link_clip and link_clip not in urls_capturadas:
@@ -443,16 +472,26 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 dados["links"]["direct"] = urls_capturadas[0]
                 for idx, u_alt in enumerate(urls_capturadas[1:], start=2):
                     dados["links"][f"mirror_{idx}"] = u_alt
-                dbg(f"Links capturados: {dados['links']}")
+                dbg(f"[{perfil}] Links capturados: {dados['links']}")
             else:
-                dbg("Nenhum link direto capturado nesta execução.")
+                dbg(f"[{perfil}] Nenhum link direto capturado nesta execução.")
 
         except Exception as e:
-            print(f"❌ Erro ao extrair '{url_alvo}': {e}", flush=True)
+            print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
         finally:
             browser.close()
 
     return dados
+
+
+def extrair_dados_ankergames(url_alvo, headless=True, perfis=("desktop", "mobile")):
+    ultimo_resultado = None
+    for perfil in perfis:
+        res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless)
+        ultimo_resultado = res
+        if res.get("links"):
+            return res
+    return ultimo_resultado
 
 
 def salvar_firebase(dados, modo="novo"):
@@ -583,14 +622,31 @@ if __name__ == "__main__":
     pos = [a for a in raw if not a.startswith("--")]
 
     modo_exec = "novo"
+    perfis_exec = ("desktop", "mobile")
+
     for a in raw:
         if a.startswith("--modo="):
             modo_exec = a.split("=", 1)[1].strip().lower()
+        elif a.startswith("--perfil="):
+            p_val = a.split("=", 1)[1].strip().lower()
+            if p_val == "desktop":
+                perfis_exec = ("desktop",)
+            elif p_val == "mobile":
+                perfis_exec = ("mobile",)
+            else:
+                perfis_exec = ("desktop", "mobile")
 
     if "--atualizar" in flags:
         modo_exec = "atualizar"
     elif "--novo" in flags:
         modo_exec = "novo"
+
+    if "--mobile" in flags:
+        perfis_exec = ("mobile",)
+    elif "--desktop" in flags:
+        perfis_exec = ("desktop",)
+    elif "--ambos" in flags:
+        perfis_exec = ("desktop", "mobile")
 
     if "--force" in flags:
         FORCE_UPDATE = True
@@ -601,7 +657,7 @@ if __name__ == "__main__":
 
     if pos and pos[0].startswith("http"):
         u = pos[0].strip()
-        res = extrair_dados_ankergames(u, headless=headless_exec)
+        res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
         if salvar_firebase(res, modo=modo_exec):
             registrar_na_lista(u)
     elif modo_exec == "atualizar":
@@ -609,7 +665,7 @@ if __name__ == "__main__":
         if not urls:
             print("⚠️ Nenhuma URL encontrada para atualizar.", flush=True)
         for u in urls:
-            res = extrair_dados_ankergames(u, headless=headless_exec)
+            res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
             salvar_firebase(res, modo="atualizar")
     elif os.path.exists(ARQUIVO_JOGOS):
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
@@ -617,10 +673,10 @@ if __name__ == "__main__":
         if not urls:
             print(f"⚠️ Nenhum link em '{ARQUIVO_JOGOS}'.", flush=True)
         for u in urls:
-            res = extrair_dados_ankergames(u, headless=headless_exec)
+            res = extrair_dados_ankergames(u, headless=headless_exec, perfis=perfis_exec)
             salvar_firebase(res, modo="novo")
     else:
         print(
-            "Uso: python ankergames/extrair_ankergames.py <url_do_jogo> [--novo|--atualizar] [--headed] [--force]",
+            "Uso: python ankergames/extrair_ankergames.py <url_do_jogo> [--novo|--atualizar] [--desktop|--mobile|--ambos] [--headed] [--force]",
             flush=True,
         )
