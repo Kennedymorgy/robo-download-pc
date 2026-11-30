@@ -106,116 +106,82 @@ def url_invalida_ou_anuncio(url):
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
+    fechou = False
     for p in list(context.pages):
         if p not in paginas_seguras:
             u = (p.url or "").strip().lower()
             if not u or "ankergames.net" not in u:
                 try:
                     p.close()
+                    fechou = True
                     dbg(f"Fechou aba externa: {u[:90]}")
                 except Exception:
                     pass
+    return fechou
 
 
-def acionar_botao_pagina_jogo(page, context, paginas_seguras):
-    disparou = False
+def clique_fisico(locator, page, context, paginas_seguras, rotulo="elemento"):
+    if locator.count() == 0:
+        dbg(f"Elemento '{rotulo}' não encontrado.")
+        return False
+
+    alvo = locator.first
     try:
-        disparou = bool(
-            page.evaluate(
-                """() => {
-                    const candidatos = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-                    const alvo = candidatos.find(el => {
-                        const clickAttr = (el.getAttribute('@click') || el.getAttribute('x-on:click') || '');
-                        const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                        return clickAttr.includes('open-download-modal') || txt === 'download' || txt.startsWith('download ');
-                    });
-                    if (!alvo) return false;
-                    alvo.scrollIntoView({ behavior: 'instant', block: 'center' });
-                    alvo.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                    return true;
-                }"""
-            )
-        )
-    except Exception as e:
-        dbg(f"Erro ao acionar botão Download da página via JS: {e}")
-
-    page.wait_for_timeout(1200)
-    fechar_abas_anuncio(context, paginas_seguras)
-    return disparou
-
-
-def acionar_direct_no_modal(page, context, paginas_seguras):
-    try:
-        ok = bool(
-            page.evaluate(
-                """() => {
-                    const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
-                    const alvo = els.find(el => {
-                        const clickAttr = (
-                            el.getAttribute('@click.prevent') ||
-                            el.getAttribute('@click') ||
-                            el.getAttribute('x-on:click') ||
-                            el.getAttribute('x-on:click.prevent') ||
-                            ''
-                        );
-                        const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                        return clickAttr.includes('generateDownloadUrl') || clickAttr.includes('download');
-                    });
-                    if (!alvo) return false;
-                    alvo.scrollIntoView({ behavior: 'instant', block: 'center' });
-                    alvo.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                    return true;
-                }"""
-            )
-        )
-        if ok:
-            dbg("Acionou generateDownloadUrl / Direct no modal via MouseEvent.")
-            return True
-    except Exception as e:
-        dbg(f"Erro ao acionar Direct no modal: {e}")
-    return False
-
-
-def capturar_link_da_tela_download(page, context, paginas_seguras):
-    urls = []
-
-    try:
-        clicou_copiar = bool(
-            page.evaluate(
-                """() => {
-                    const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-                    const btn = els.find(el => {
-                        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                        return t.includes('copiar link') || t.includes('copy link');
-                    });
-                    if (!btn) return false;
-                    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                    return true;
-                }"""
-            )
-        )
-        if clicou_copiar:
-            dbg("Clicou em 'Copiar link' na tela de download.")
-            page.wait_for_timeout(600)
-            fechar_abas_anuncio(context, paginas_seguras)
+        alvo.scroll_into_view_if_needed(timeout=5000)
+        page.wait_for_timeout(300)
     except Exception:
         pass
 
-    for _ in range(3):
+    box = alvo.bounding_box()
+    if not box:
+        dbg(f"Sem bounding_box para '{rotulo}', tentando clique padrão...")
         try:
-            txt = (
-                page.evaluate(
-                    "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
-                )
-                or ""
-            ).strip()
-            if txt and not url_invalida_ou_anuncio(txt) and txt not in urls:
-                urls.append(txt)
-                break
-        except Exception:
-            pass
-        page.wait_for_timeout(250)
+            alvo.click(timeout=5000)
+            return True
+        except Exception as e:
+            dbg(f"Falha ao clicar em '{rotulo}': {e}")
+            return False
 
+    cx = box["x"] + box["width"] / 2.0
+    cy = box["y"] + box["height"] / 2.0
+    dbg(f"Movendo mouse para ({cx:.1f}, {cy:.1f}) e clicando em '{rotulo}'...")
+    page.mouse.move(cx, cy, steps=8)
+    page.wait_for_timeout(150)
+    page.mouse.click(cx, cy)
+    page.wait_for_timeout(800)
+
+    if fechar_abas_anuncio(context, paginas_seguras):
+        dbg(f"Anúncio aberto ao clicar em '{rotulo}' foi fechado; repetindo clique físico...")
+        page.bring_to_front()
+        page.wait_for_timeout(400)
+        box2 = alvo.bounding_box() or box
+        cx2 = box2["x"] + box2["width"] / 2.0
+        cy2 = box2["y"] + box2["height"] / 2.0
+        page.mouse.move(cx2, cy2, steps=8)
+        page.wait_for_timeout(150)
+        page.mouse.click(cx2, cy2)
+        page.wait_for_timeout(800)
+        fechar_abas_anuncio(context, paginas_seguras)
+
+    return True
+
+
+def modal_download_visivel(page):
+    try:
+        if page.get_by_role("dialog").filter(has_text="Direct").count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        if page.get_by_text("Link para baixar", exact=False).count() > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def buscar_links_na_pagina(page):
+    encontrados = []
     try:
         candidatos = page.evaluate(
             """() => {
@@ -241,12 +207,28 @@ def capturar_link_da_tela_download(page, context, paginas_seguras):
                     k in c_limpo.lower()
                     for k in ("dlproxy", "datanodes", "/download/", ".zip", ".rar", ".7z", ".iso", "token=", "expires=")
                 ):
-                    if c_limpo not in urls:
-                        urls.append(c_limpo)
+                    if c_limpo not in encontrados:
+                        encontrados.append(c_limpo)
     except Exception as e:
         dbg(f"Erro ao extrair links do DOM: {e}")
+    return encontrados
 
-    return urls
+
+def ler_clipboard(page):
+    for _ in range(3):
+        try:
+            txt = (
+                page.evaluate(
+                    "async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }"
+                )
+                or ""
+            ).strip()
+            if txt and not url_invalida_ou_anuncio(txt):
+                return txt
+        except Exception:
+            pass
+        page.wait_for_timeout(250)
+    return ""
 
 
 def extrair_dados_ankergames(url_alvo, headless=True):
@@ -274,7 +256,7 @@ def extrair_dados_ankergames(url_alvo, headless=True):
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
+                "Chrome/126.0.0.0 Safari/537.36"
             ),
             viewport={"width": 1366, "height": 768},
             accept_downloads=True,
@@ -323,7 +305,10 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                 if "ankergames.net" in u and ("livewire" in u or resp.status in (200, 201, 302)):
                     try:
                         corpo_resp = resp.text() or ""
-                        for m in re.findall(r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+", corpo_resp):
+                        for m in re.findall(
+                            r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
+                            corpo_resp,
+                        ):
                             full_dl = urljoin(url_alvo, m.replace("\\/", "/"))
                             if full_dl not in urls_download_rota:
                                 dbg(f"URL /download/ encontrada na resposta: {full_dl}")
@@ -374,26 +359,31 @@ def extrair_dados_ankergames(url_alvo, headless=True):
 
             dbg(f"Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
 
-            acionar_botao_pagina_jogo(page, context, paginas_seguras)
-            page.wait_for_timeout(1200)
-            fechar_abas_anuncio(context, paginas_seguras)
+            # 1) Clicar fisicamente no botão Download da página do jogo
+            btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')")
+            clique_fisico(btn_dl_jogo, page, context, paginas_seguras, "Download na página")
 
-            if not acionar_direct_no_modal(page, context, paginas_seguras):
-                page.wait_for_timeout(800)
+            if not modal_download_visivel(page):
+                page.wait_for_timeout(700)
                 fechar_abas_anuncio(context, paginas_seguras)
-                acionar_botao_pagina_jogo(page, context, paginas_seguras)
-                page.wait_for_timeout(1200)
-                fechar_abas_anuncio(context, paginas_seguras)
-                acionar_direct_no_modal(page, context, paginas_seguras)
+                clique_fisico(btn_dl_jogo, page, context, paginas_seguras, "Download na página (2ª tentativa)")
 
-            prazo = time.time() + 18.0
+            # 2) Clicar fisicamente no botão Download do Direct dentro do modal
+            dialog = page.get_by_role("dialog")
+            btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I))
+            if btn_direct.count() == 0:
+                btn_direct = page.locator("a[href='#'][type='submit'], a:has-text('Download')").last
+
+            clique_fisico(btn_direct, page, context, paginas_seguras, "Download Direct no modal")
+
+            # 3) Aguardar redirecionamento para /download/...
+            prazo = time.time() + 20.0
             while time.time() < prazo:
                 fechar_abas_anuncio(context, paginas_seguras)
                 if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
                     break
                 page.wait_for_timeout(500)
 
-            # Se interceptou rota /download/... mas o navegador ainda não mudou de página, navega até ela
             if "/download/" not in (page.url or "") and urls_download_rota:
                 alvo_dl = urls_download_rota[0]
                 dbg(f"Navegando diretamente para rota de download: {alvo_dl}")
@@ -405,10 +395,21 @@ def extrair_dados_ankergames(url_alvo, headless=True):
                     dbg(f"Aviso ao navegar para {alvo_dl}: {e}")
 
             dbg(f"URL atual após modal: {page.url}")
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(2500)
             fechar_abas_anuncio(context, paginas_seguras)
 
-            for extra_u in capturar_link_da_tela_download(page, context, paginas_seguras):
+            # 4) Clicar fisicamente em "Copiar link" se disponível e capturar links
+            btn_copiar = page.locator("button, a, [role='button']").filter(
+                has_text=re.compile(r"copiar link|copy link", re.I)
+            )
+            if btn_copiar.count() > 0:
+                clique_fisico(btn_copiar, page, context, paginas_seguras, "Copiar link")
+
+            link_clip = ler_clipboard(page)
+            if link_clip and link_clip not in urls_capturadas:
+                urls_capturadas.insert(0, link_clip)
+
+            for extra_u in buscar_links_na_pagina(page):
                 if extra_u not in urls_capturadas:
                     urls_capturadas.append(extra_u)
 
