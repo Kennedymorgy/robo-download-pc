@@ -4,7 +4,7 @@ import sys
 import json
 import time
 import random
-from urllib.parse import urlparse, urljoin, quote
+from urllib.parse import urlparse, urljoin
 import firebase_admin
 from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
