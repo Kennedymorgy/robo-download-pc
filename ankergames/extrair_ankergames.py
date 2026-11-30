@@ -106,7 +106,7 @@ def url_invalida_ou_anuncio(url):
     return False
 
 
-def fechar_abas_anuncio(context, paginas_seguras):
+def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
     fechou = False
     for p in list(context.pages):
         if p not in paginas_seguras:
@@ -115,7 +115,7 @@ def fechar_abas_anuncio(context, paginas_seguras):
                 try:
                     p.close()
                     fechou = True
-                    dbg(f"Fechou aba externa: {u[:90]}")
+                    dbg(f"[{perfil}] Fechou aba externa: {u[:90]}")
                 except Exception:
                     pass
     return fechou
@@ -149,6 +149,47 @@ def criar_contexto_ankergames(browser, perfil="desktop"):
     )
 
 
+def inspecionar_estado_modal(page, perfil):
+    try:
+        info = page.evaluate(
+            """() => {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(el => {
+                    const r = el.getBoundingClientRect();
+                    const st = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+                });
+                const dlBtns = Array.from(document.querySelectorAll('a, button, [role="button"]')).filter(el => {
+                    const r = el.getBoundingClientRect();
+                    const st = window.getComputedStyle(el);
+                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && txt.includes('download');
+                }).map(el => ({
+                    tag: el.tagName.toLowerCase(),
+                    txt: (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 40),
+                    click: el.getAttribute('@click.prevent') || el.getAttribute('@click') || el.getAttribute('x-on:click') || '',
+                    wire: el.getAttribute('wire:click') || '',
+                    href: el.getAttribute('href') || ''
+                }));
+                return {
+                    dialogs_visiveis: dialogs.length,
+                    texto_dialog: dialogs.length ? (dialogs[0].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 160) : '',
+                    botoes_download_visiveis: dlBtns
+                };
+            }"""
+        )
+        dbg(
+            f"[{perfil}] Estado -> dialogs={info.get('dialogs_visiveis')} | "
+            f"botoes_dl={len(info.get('botoes_download_visiveis') or [])} | "
+            f"detalhes={json.dumps(info.get('botoes_download_visiveis') or [], ensure_ascii=False)}"
+        )
+        if info.get("texto_dialog"):
+            dbg(f"[{perfil}] Texto do modal: {info.get('texto_dialog')}")
+        return info
+    except Exception as e:
+        dbg(f"[{perfil}] Falha ao inspecionar estado: {e}")
+        return {}
+
+
 def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", rotulo="elemento"):
     if locator.count() == 0:
         dbg(f"[{perfil}] Elemento '{rotulo}' não encontrado.")
@@ -164,9 +205,10 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
     box = alvo.bounding_box()
     if not box:
         try:
+            dbg(f"[{perfil}] Sem box em '{rotulo}', tentando evaluate click...")
             alvo.evaluate("el => el.click()")
-            page.wait_for_timeout(700)
-            fechar_abas_anuncio(context, paginas_seguras)
+            page.wait_for_timeout(800)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
             return True
         except Exception as e:
             dbg(f"[{perfil}] Falha ao acionar '{rotulo}': {e}")
@@ -186,9 +228,9 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
         page.wait_for_timeout(150)
         page.mouse.click(cx, cy)
 
-    page.wait_for_timeout(800)
+    page.wait_for_timeout(900)
 
-    if fechar_abas_anuncio(context, paginas_seguras):
+    if fechar_abas_anuncio(context, paginas_seguras, perfil):
         dbg(f"[{perfil}] Anúncio fechado após ação em '{rotulo}'; repetindo...")
         page.bring_to_front()
         page.wait_for_timeout(400)
@@ -204,8 +246,8 @@ def acionar_elemento(locator, page, context, paginas_seguras, perfil="desktop", 
             page.mouse.move(cx2, cy2, steps=8)
             page.wait_for_timeout(150)
             page.mouse.click(cx2, cy2)
-        page.wait_for_timeout(800)
-        fechar_abas_anuncio(context, paginas_seguras)
+        page.wait_for_timeout(900)
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
 
     return True
 
@@ -224,20 +266,20 @@ def modal_download_visivel(page):
     return False
 
 
-def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=20):
+def aguardar_rede_ou_navegacao(page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=18):
     prazo = time.time() + timeout_s
     while time.time() < prazo:
-        fechar_abas_anuncio(context, paginas_seguras)
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
         if "/download/" in (page.url or "") or urls_download_rota or urls_capturadas:
             return True
         page.wait_for_timeout(500)
     return False
 
 
-def aguardar_download_pronto(page, context, paginas_seguras, max_segundos=25):
+def aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25):
     prazo = time.time() + max_segundos
     while time.time() < prazo:
-        fechar_abas_anuncio(context, paginas_seguras)
+        fechar_abas_anuncio(context, paginas_seguras, perfil)
         try:
             corpo = (page.inner_text("body") or "").lower()
             tem_copiar = page.locator("button, a, [role='button']").filter(
@@ -317,6 +359,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
 
     urls_capturadas = []
     urls_download_rota = []
+    pos_clique_modal = [False]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -343,6 +386,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
         def _on_request(req):
             try:
                 u = (req.url or "").strip()
+                if pos_clique_modal[0] and "ankergames.net" in u:
+                    dbg(f"[{perfil}] REQ pós-modal: {req.method} {u[:120]}")
                 if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
                     dbg(f"[{perfil}] Rota /download/ detectada: {u}")
                     urls_download_rota.append(u)
@@ -361,12 +406,17 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 cd = (resp.headers.get("content-disposition") or "").lower()
                 ct = (resp.headers.get("content-type") or "").lower()
 
+                if pos_clique_modal[0] and "ankergames.net" in u:
+                    dbg(f"[{perfil}] RESP pós-modal: {resp.status} {u[:120]} loc={loc[:80]}")
+
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
                 if "ankergames.net" in u and resp.status in (200, 201, 302):
                     try:
                         corpo_resp = resp.text() or ""
+                        if pos_clique_modal[0] and ("download" in corpo_resp.lower() or "dlproxy" in corpo_resp.lower()):
+                            dbg(f"[{perfil}] Trecho resposta ({u[:80]}): {corpo_resp[:220]}")
                         for m in re.findall(
                             r"https?://[^\"'\\\s<>]+/download/[^\"'\\\s<>]+|/download/[A-Za-z0-9_\-./=]+",
                             corpo_resp,
@@ -405,7 +455,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
         try:
             dbg(f"[{perfil}] Abrindo página do jogo: {url_alvo}")
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
-            fechar_abas_anuncio(context, paginas_seguras)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
             page.wait_for_timeout(2000)
 
             titulo = ""
@@ -425,24 +475,28 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                     dados["foto"] = urljoin(url_alvo, foto)
 
             dbg(f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', tamanho='{dados['tamanho']}'")
+            inspecionar_estado_modal(page, perfil)
 
             btn_dl_jogo = page.locator("button:has-text('Download'), a:has-text('Download')")
             acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página")
 
             if not modal_download_visivel(page):
                 page.wait_for_timeout(700)
-                fechar_abas_anuncio(context, paginas_seguras)
+                fechar_abas_anuncio(context, paginas_seguras, perfil)
                 acionar_elemento(btn_dl_jogo, page, context, paginas_seguras, perfil, "Download na página (2ª tentativa)")
+
+            inspecionar_estado_modal(page, perfil)
 
             dialog = page.get_by_role("dialog")
             btn_direct = dialog.locator("a, button").filter(has_text=re.compile(r"^Download", re.I))
             if btn_direct.count() == 0:
                 btn_direct = page.locator("a[href='#'][type='submit'], a:has-text('Download')").last
 
+            pos_clique_modal[0] = True
             acionar_elemento(btn_direct, page, context, paginas_seguras, perfil, "Download Direct no modal")
 
             aguardar_rede_ou_navegacao(
-                page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=15
+                page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=15
             )
 
             if "/download/" not in (page.url or "") and not urls_download_rota and btn_direct.count() > 0:
@@ -450,7 +504,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                     dbg(f"[{perfil}] Tentando clique direto no elemento do modal...")
                     btn_direct.first.evaluate("el => el.click()")
                     aguardar_rede_ou_navegacao(
-                        page, context, paginas_seguras, urls_download_rota, urls_capturadas, timeout_s=10
+                        page, context, paginas_seguras, urls_download_rota, urls_capturadas, perfil, timeout_s=10
                     )
                 except Exception:
                     pass
@@ -460,14 +514,15 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=True):
                 dbg(f"[{perfil}] Navegando diretamente para rota de download: {alvo_dl}")
                 try:
                     page.goto(alvo_dl, wait_until="domcontentloaded", timeout=30000)
-                    fechar_abas_anuncio(context, paginas_seguras)
+                    fechar_abas_anuncio(context, paginas_seguras, perfil)
                 except Exception as e:
                     dbg(f"[{perfil}] Aviso ao navegar para {alvo_dl}: {e}")
 
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
+            inspecionar_estado_modal(page, perfil)
 
-            aguardar_download_pronto(page, context, paginas_seguras, max_segundos=25)
-            fechar_abas_anuncio(context, paginas_seguras)
+            aguardar_download_pronto(page, context, paginas_seguras, perfil, max_segundos=25)
+            fechar_abas_anuncio(context, paginas_seguras, perfil)
 
             btn_copiar = page.locator("button, a, [role='button']").filter(
                 has_text=re.compile(r"copiar link|copy link", re.I)
