@@ -407,13 +407,16 @@ def buscar_links_na_pagina(page):
                 if (Array.isArray(window.__CAPTURED_LINKS__)) {
                     for (const item of window.__CAPTURED_LINKS__) out.push(String(item));
                 }
-                const attrs = ['href', 'value', 'data-url', 'data-href', 'data-link', 'data-copy', 'x-data', 'onclick'];
                 const all = document.querySelectorAll('a, button, input, textarea, div, span');
                 for (let i = 0; i < all.length; i++) {
                     const el = all[i];
-                    for (let j = 0; j < attrs.length; j++) {
-                        const v = el.getAttribute(attrs[j]);
-                        if (v) out.push(String(v).trim());
+                    if (el.attributes) {
+                        for (let j = 0; j < el.attributes.length; j++) {
+                            const attr = el.attributes[j];
+                            if (attr && attr.value && attr.value.includes('http')) {
+                                out.push(String(attr.value).trim());
+                            }
+                        }
                     }
                     if ('value' in el && el.value) out.push(String(el.value).trim());
                     const txt = (el.innerText || el.textContent || '').trim();
@@ -451,18 +454,15 @@ def ler_clipboard(page):
     return ""
 
 
-def contagem_regressiva_ativa(page):
+def download_esta_pronto(page):
     try:
         corpo = (page.inner_text("body") or "").lower()
-        return bool(
-            re.search(r"\b(5|4|3|2|1)\s*(s|seg|segundos?|seconds?)?\b", corpo)
-            and ("aguarde" in corpo or "wait" in corpo or "contador" in corpo or "gerando" in corpo or "preparando" in corpo)
-        )
+        return ("100% ready" in corpo) or ("download ready" in corpo)
     except Exception:
         return False
 
 
-def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=65):
+def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, pos_clique_copiar, perfil, max_segundos=65):
     instalar_hooks_pagina(page)
     prazo = time.time() + max_segundos
     clicou_copiar = False
@@ -481,16 +481,16 @@ def aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_captu
             urls_capturadas.insert(0, clip)
             return True
 
-        if not contagem_regressiva_ativa(page):
+        if download_esta_pronto(page) and not clicou_copiar:
             try:
                 btn_copiar = page.locator("button, a, [role='button']").filter(
                     has_text=re.compile(r"copiar link|copy link", re.I)
                 )
                 if btn_copiar.count() > 0:
-                    if not clicou_copiar:
-                        clicou_copiar = True
-                        acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
-                        page.wait_for_timeout(600)
+                    clicou_copiar = True
+                    pos_clique_copiar[0] = True
+                    acionar_elemento(btn_copiar, page, context, paginas_seguras, perfil, "Copiar link")
+                    page.wait_for_timeout(1500)
                     for u_pos in buscar_links_na_pagina(page):
                         if u_pos not in urls_capturadas:
                             dbg(f"[{perfil}] Link direto após Copiar link: {u_pos}")
@@ -531,6 +531,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
     urls_capturadas = []
     urls_download_rota = []
     pos_clique_modal = [False]
+    pos_clique_copiar = [False]
     bloqueio_cf = [False]
 
     with sync_playwright() as p:
@@ -570,7 +571,9 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         def _on_request(req):
             try:
                 u = (req.url or "").strip()
-                if pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
+                if pos_clique_copiar[0] and not url_invalida_ou_anuncio(u):
+                    dbg(f"[{perfil}] REQ pós-copiar: {req.method} {u[:140]}")
+                elif pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
                     dbg(f"[{perfil}] REQ pós-modal: {req.method} {u[:120]}")
                 if "/download/" in u and "ankergames.net" in u and u not in urls_download_rota:
                     dbg(f"[{perfil}] Rota /download/ detectada: {u}")
@@ -588,13 +591,24 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 cd = (resp.headers.get("content-disposition") or "").lower()
                 ct = (resp.headers.get("content-type") or "").lower()
 
-                if pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
+                if pos_clique_copiar[0] and not url_invalida_ou_anuncio(u):
+                    dbg(f"[{perfil}] RESP pós-copiar: {resp.status} {u[:140]} loc={loc[:80]}")
+                elif pos_clique_modal[0] and "ankergames.net" in u and not url_invalida_ou_anuncio(u):
                     dbg(f"[{perfil}] RESP pós-modal: {resp.status} {u[:120]} loc={loc[:80]}")
 
                 if "/download/" in loc and loc not in urls_download_rota:
                     urls_download_rota.append(urljoin(url_alvo, loc))
 
-                if ("ankergames.net" in u or "dlproxy" in u) and resp.status in (200, 201, 302, 403, 407, 419, 422, 429):
+                if ("ankergames.net" in u or "dlproxy" in u or pos_clique_copiar[0]) and resp.status in (
+                    200,
+                    201,
+                    302,
+                    403,
+                    407,
+                    419,
+                    422,
+                    429,
+                ):
                     try:
                         corpo_resp = resp.text() or ""
                         if "just a moment" in corpo_resp.lower() and resp.status == 403:
@@ -688,7 +702,9 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             dbg(f"[{perfil}] URL atual após modal: {page.url}")
 
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=55)
-            aguardar_e_coletar_links_download(page, context, paginas_seguras, urls_capturadas, perfil, max_segundos=65)
+            aguardar_e_coletar_links_download(
+                page, context, paginas_seguras, urls_capturadas, pos_clique_copiar, perfil, max_segundos=65
+            )
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
             links_reais = [u for u in urls_capturadas if e_link_direto_final(u)]
