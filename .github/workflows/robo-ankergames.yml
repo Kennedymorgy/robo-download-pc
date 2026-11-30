@@ -1,14 +1,25 @@
 name: Robo AnkerGames
 
 on:
+  schedule:
+    # Roda 2 vezes por dia (06:00 e 18:00 UTC) verificando e renovando links se mudarem
+    - cron: "0 6,18 * * *"
   workflow_dispatch:
     inputs:
+      acao:
+        description: "Escolha: novo ou atualizar"
+        required: true
+        default: "novo"
+        type: choice
+        options:
+          - novo
+          - atualizar
       url_jogo:
-        description: "URL de um jogo do AnkerGames (deixe vazio para rodar ankergames/jogos.txt)"
+        description: "URL de um jogo do AnkerGames (deixe vazio para usar ankergames/jogos.txt ou todos)"
         required: false
         default: ""
       force:
-        description: "Forçar atualização no Firebase (true/false)"
+        description: "Forçar gravação no Firebase (true/false)"
         required: false
         default: "false"
 
@@ -36,8 +47,10 @@ jobs:
           FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
           FORCE_UPDATE: ${{ inputs.force }}
         run: |
-          if [ -n "${{ inputs.url_jogo }}" ]; then
-            python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python ankergames/extrair_ankergames.py --atualizar
+          elif [ -n "${{ inputs.url_jogo }}" ]; then
+            python ankergames/extrair_ankergames.py "${{ inputs.url_jogo }}" --modo=${{ inputs.acao }}
           else
-            python ankergames/extrair_ankergames.py
+            python ankergames/extrair_ankergames.py --modo=${{ inputs.acao }}
           fi
