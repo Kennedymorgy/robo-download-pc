@@ -1,0 +1,63 @@
+name: SteamGG Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      url_jogo:
+        description: "URL do jogo no SteamGG (opcional)"
+        required: false
+        default: ""
+      modo:
+        description: "Modo de execução (novo ou atualizar)"
+        required: false
+        default: "novo"
+      force:
+        description: "Forçar gravação mesmo sem mudança (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  extrair-steamgg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies & Playwright + Xvfb
+        run: |
+          python -m pip install --upgrade pip
+          pip install firebase-admin playwright playwright-stealth
+          sudo apt-get update && sudo apt-get install -y xvfb
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run SteamGG Extractor
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          HEADLESS: "false"
+          DEBUG: "1"
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.modo }}" = "atualizar" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --atualizar"
+          else
+            EXTRA_FLAGS="$EXTRA_FLAGS --novo"
+          fi
+
+          if [ "${{ inputs.force }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --force"
+          fi
+
+          if [ -n "${{ inputs.url_jogo }}" ]; then
+            xvfb-run -a python steamgg/extrair_steamgg.py "${{ inputs.url_jogo }}" $EXTRA_FLAGS --ambos
+          else
+            xvfb-run -a python steamgg/extrair_steamgg.py $EXTRA_FLAGS --ambos
+          fi
