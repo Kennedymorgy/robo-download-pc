@@ -1,6 +1,8 @@
 name: SteamGG Sync
 
 on:
+  schedule:
+    - cron: "0 6,18 * * *"
   workflow_dispatch:
     inputs:
       url_jogo:
@@ -45,6 +47,11 @@ jobs:
           HEADLESS: "false"
           DEBUG: "1"
         run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            xvfb-run -a python steamgg/extrair_steamgg.py --atualizar --ambos
+            exit 0
+          fi
+
           if [ "${{ inputs.modo }}" = "atualizar" ]; then
             MODO_FLAG="--atualizar"
           else
