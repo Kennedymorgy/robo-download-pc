@@ -81,7 +81,6 @@ MAPA_ALIASES_HOST = {
     "vking": ("vikingfile.com", "viking", "vking"),
     "akira": ("akirabox.com", "akirabox", "akira"),
     "akirabox": ("akirabox.com", "akirabox", "akira"),
-    "filek": ("filek",),
     "pixeldrain": ("pixeldrain.com", "pixeldrain"),
     "buzzheavier": ("buzzheavier.com", "buzzheavier"),
     "1fichier": ("1fichier.com", "1fichier"),
@@ -292,7 +291,11 @@ def e_link_opcao_valido(url, nome_opcao=""):
     if chave and chave in low:
         return True
 
-    return any(h in low for h in HOSTS_CONHECIDOS)
+    if any(h in low for h in HOSTS_CONHECIDOS):
+        return True
+
+    # Para opções sem domínio fixo (ex.: FileK), aceita URL externa limpa não ignorada
+    return u.startswith(("http://", "https://"))
 
 
 def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
@@ -407,7 +410,8 @@ def rolar_ate_download_here(page, perfil):
         pass
 
 
-def buscar_links_no_html_para_opcao(page, nome_opcao):
+def buscar_links_no_html_para_opcao(page, nome_opcao, links_ja_usados=None):
+    usados = links_ja_usados or set()
     try:
         html = page.content() or ""
     except Exception:
@@ -418,7 +422,12 @@ def buscar_links_no_html_para_opcao(page, nome_opcao):
     candidatos = re.findall(r"https?://[^\s\"'<>\\]+", html)
     for raw_url in candidatos:
         limpo = raw_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
-        if e_link_opcao_valido(limpo, nome_opcao):
+        if limpo not in usados and e_link_opcao_valido(limpo, nome_opcao):
+            # Evita pegar domínios de host já atribuídos a outra opção
+            chave = normalizar_chave_opcao(nome_opcao)
+            if chave not in MAPA_ALIASES_HOST:
+                if any(h in limpo.lower() for h in ("gofile.io", "datanodes.to", "vikingfile.com", "akirabox.com")):
+                    continue
             return limpo
     return ""
 
@@ -493,18 +502,21 @@ def clicar_uma_vez(alvo, page, perfil="desktop"):
         alvo.evaluate("el => el.click()")
 
 
-def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil="desktop", max_tentativas=14):
+def capturar_opcao_com_tentativas(
+    opcao, page, context, paginas_seguras, perfil="desktop", max_tentativas=14, links_ja_usados=None
+):
     nome_op = opcao["nome"]
     chave_op = opcao["chave"]
     alvo = opcao["locator"]
+    usados = links_ja_usados or set()
 
     href_ini = (opcao.get("href_inicial") or "").strip()
-    if href_ini.startswith("http") and e_link_opcao_valido(href_ini, nome_op):
+    if href_ini.startswith("http") and href_ini not in usados and e_link_opcao_valido(href_ini, nome_op):
         dbg(f"[{perfil}] Opção '{nome_op}' já possui href direto: {href_ini}")
         return href_ini
 
-    link_html_ini = buscar_links_no_html_para_opcao(page, nome_op)
-    if link_html_ini:
+    link_html_ini = buscar_links_no_html_para_opcao(page, nome_op, usados)
+    if link_html_ini and chave_op in MAPA_ALIASES_HOST:
         dbg(f"[{perfil}] Opção '{nome_op}' encontrada no HTML/DOM: {link_html_ini}")
         return link_html_ini
 
@@ -515,19 +527,19 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
 
         def _on_req(req):
             u = (req.url or "").strip()
-            if e_link_opcao_valido(u, nome_op) and u not in urls_vistas:
+            if u not in usados and e_link_opcao_valido(u, nome_op):
                 urls_vistas.append(u)
 
         def _on_resp(resp):
             u = (resp.url or "").strip()
             loc = (resp.headers.get("location") or "").strip()
             for cand in (u, loc):
-                if cand and e_link_opcao_valido(cand, nome_op) and cand not in urls_vistas:
+                if cand and cand not in usados and e_link_opcao_valido(cand, nome_op):
                     urls_vistas.append(cand)
 
         def _on_dl(dl):
             u = (dl.url or "").strip()
-            if e_link_opcao_valido(u, nome_op) and u not in urls_vistas:
+            if u not in usados and e_link_opcao_valido(u, nome_op):
                 urls_vistas.append(u)
             try:
                 dl.cancel()
@@ -545,13 +557,13 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
 
             abas_externas = fechar_abas_anuncio(context, paginas_seguras, perfil)
             for ext in abas_externas:
-                if e_link_opcao_valido(ext, nome_op) and ext not in urls_vistas:
+                if ext not in usados and e_link_opcao_valido(ext, nome_op):
                     urls_vistas.append(ext)
 
             for p_extra in list(context.pages):
                 if p_extra not in paginas_seguras:
                     u_ex = (p_extra.url or "").strip()
-                    if e_link_opcao_valido(u_ex, nome_op) and u_ex not in urls_vistas:
+                    if u_ex not in usados and e_link_opcao_valido(u_ex, nome_op):
                         urls_vistas.append(u_ex)
                     try:
                         p_extra.close()
@@ -561,7 +573,7 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
             try:
                 capt_js = page.evaluate("() => window.__STEAMGG_CAPTURED__ || []") or []
                 for c_u in capt_js:
-                    if e_link_opcao_valido(c_u, nome_op) and c_u not in urls_vistas:
+                    if c_u not in usados and e_link_opcao_valido(c_u, nome_op):
                         urls_vistas.append(c_u)
             except Exception:
                 pass
@@ -579,13 +591,17 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
                 ) or []
                 for av in attrs:
                     for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
-                        if e_link_opcao_valido(sub, nome_op) and sub not in urls_vistas:
+                        if sub not in usados and e_link_opcao_valido(sub, nome_op):
                             urls_vistas.append(sub)
             except Exception:
                 pass
 
+            link_html_pos = buscar_links_no_html_para_opcao(page, nome_op, usados)
+            if link_html_pos and link_html_pos not in urls_vistas:
+                urls_vistas.append(link_html_pos)
+
             url_depois = (page.url or "").strip()
-            if url_depois and url_depois != url_antes and e_link_opcao_valido(url_depois, nome_op):
+            if url_depois and url_depois != url_antes and url_depois not in usados and e_link_opcao_valido(url_depois, nome_op):
                 dbg(f"[{perfil}] '{nome_op}' navegou para: {url_depois}")
                 try:
                     page.goto(url_antes, wait_until="domcontentloaded", timeout=45000)
@@ -685,6 +701,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             opcoes = descobrir_opcoes_download(page)
             dbg(f"[{perfil}] Opções encontradas: {[o['nome'] for o in opcoes]}")
 
+            links_usados = set()
             for op in opcoes:
                 chave = op["chave"]
                 if chave in dados["links"]:
@@ -696,9 +713,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                     paginas_seguras,
                     perfil=perfil,
                     max_tentativas=14,
+                    links_ja_usados=links_usados,
                 )
                 if link_cap and e_link_opcao_valido(link_cap, op["nome"]):
                     dados["links"][chave] = link_cap
+                    links_usados.add(link_cap)
 
         except Exception as e:
             print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
