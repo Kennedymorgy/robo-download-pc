@@ -28,6 +28,7 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "steamgg.net",
+    "tolstoycomments.com",
     "doubleclick.net",
     "googlesyndication",
     "google-analytics",
@@ -54,10 +55,11 @@ HOSTS_CONHECIDOS = (
     "datanodes",
     "vking",
     "viking",
+    "akira",
+    "akirabox",
     "filek",
     "pixeldrain",
     "buzzheavier",
-    "akirabox",
     "1fichier",
     "mega.nz",
     "mediafire",
@@ -67,9 +69,24 @@ HOSTS_CONHECIDOS = (
     "uploadhaven",
     "bowfile",
     "hexupload",
-    "dood",
-    "streamtape",
 )
+
+MAPA_ALIASES_HOST = {
+    "gofile": ("gofile.io", "gofile"),
+    "datanode": ("datanodes.to", "datanode", "datanodes"),
+    "datanodes": ("datanodes.to", "datanode", "datanodes"),
+    "viking": ("vikingfile.com", "viking", "vking"),
+    "vking": ("vikingfile.com", "viking", "vking"),
+    "akira": ("akirabox.com", "akirabox", "akira"),
+    "akirabox": ("akirabox.com", "akirabox", "akira"),
+    "filek": ("filek",),
+    "pixeldrain": ("pixeldrain.com", "pixeldrain"),
+    "buzzheavier": ("buzzheavier.com", "buzzheavier"),
+    "1fichier": ("1fichier.com", "1fichier"),
+    "mediafire": ("mediafire.com", "mediafire"),
+    "modsfire": ("modsfire.com", "modsfire"),
+    "uploadhaven": ("uploadhaven.com", "uploadhaven"),
+}
 
 HOOK_JANELA_JS = """() => {
     window.__STEAMGG_CAPTURED__ = window.__STEAMGG_CAPTURED__ || [];
@@ -221,7 +238,22 @@ def url_invalida_ou_anuncio(url):
     u = url.lower().strip()
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
         return True
-    if u.endswith((".css", ".js", ".woff", ".woff2", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")):
+    if u.endswith(
+        (
+            ".css",
+            ".js",
+            ".woff",
+            ".woff2",
+            ".svg",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".ico",
+            ".json",
+            ".xml",
+        )
+    ):
         return True
     if any(
         k in u
@@ -236,6 +268,11 @@ def url_invalida_ou_anuncio(url):
             "juicyads",
             "exoclick",
             "hilltopads",
+            "countcomment",
+            "analytics",
+            "pixel",
+            "beacon",
+            "syndication",
         )
     ):
         return True
@@ -248,12 +285,16 @@ def e_link_opcao_valido(url, nome_opcao=""):
         return False
     low = u.lower()
     chave = normalizar_chave_opcao(nome_opcao)
+
+    # Se conhecemos o host/alias da opção, exige que a URL contenha pelo menos um deles
+    aliases = MAPA_ALIASES_HOST.get(chave)
+    if aliases:
+        return any(a in low for a in aliases)
+
     if chave and chave in low:
         return True
-    if any(h in low for h in HOSTS_CONHECIDOS):
-        return True
-    # Qualquer URL externa que não seja rede social/anúncio/domínio ignorado
-    return u.startswith("https://")
+
+    return any(h in low for h in HOSTS_CONHECIDOS)
 
 
 def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
@@ -373,55 +414,49 @@ def descobrir_opcoes_download(page):
     opcoes = []
     nomes_vistos = set()
 
-    # Prioriza elementos dentro/após 'DOWNLOAD HERE' se existir, mas também varre botões/links de hosts
-    seletores = [
-        "a, button, [role='button']",
-    ]
-    for sel in seletores:
-        loc = page.locator(sel)
-        total = loc.count()
-        for i in range(total):
-            el = loc.nth(i)
-            try:
-                if not el.is_visible():
-                    continue
-                txt_raw = (el.inner_text(timeout=800) or el.text_content(timeout=800) or "").strip()
-                txt_limpo = re.sub(r"\s+", " ", txt_raw).strip()
-                href = (el.get_attribute("href") or "").strip()
-
-                if not txt_limpo or len(txt_limpo) > 35:
-                    continue
-
-                low_txt = txt_limpo.lower()
-                low_href = href.lower()
-
-                eh_host = any(h in low_txt or h in low_href for h in HOSTS_CONHECIDOS)
-                # Evita botões de navegação, busca, login, etc.
-                eh_ruido = low_txt in (
-                    "download",
-                    "free download",
-                    "all games",
-                    "home",
-                    "menu",
-                    "search",
-                    "steam store",
-                    "support",
-                    "dmca",
-                )
-                if eh_host and not eh_ruido:
-                    chave = normalizar_chave_opcao(txt_limpo)
-                    if chave and chave not in nomes_vistos:
-                        nomes_vistos.add(chave)
-                        opcoes.append(
-                            {
-                                "nome": txt_limpo,
-                                "chave": chave,
-                                "locator": el,
-                                "href_inicial": href,
-                            }
-                        )
-            except Exception:
+    loc = page.locator("a, button, [role='button']")
+    total = loc.count()
+    for i in range(total):
+        el = loc.nth(i)
+        try:
+            if not el.is_visible():
                 continue
+            txt_raw = (el.inner_text(timeout=800) or el.text_content(timeout=800) or "").strip()
+            txt_limpo = re.sub(r"\s+", " ", txt_raw).strip()
+            href = (el.get_attribute("href") or "").strip()
+
+            if not txt_limpo or len(txt_limpo) > 35:
+                continue
+
+            low_txt = txt_limpo.lower()
+            low_href = href.lower()
+
+            eh_host = any(h in low_txt or h in low_href for h in HOSTS_CONHECIDOS)
+            eh_ruido = low_txt in (
+                "download",
+                "free download",
+                "all games",
+                "home",
+                "menu",
+                "search",
+                "steam store",
+                "support",
+                "dmca",
+            )
+            if eh_host and not eh_ruido:
+                chave = normalizar_chave_opcao(txt_limpo)
+                if chave and chave not in nomes_vistos:
+                    nomes_vistos.add(chave)
+                    opcoes.append(
+                        {
+                            "nome": txt_limpo,
+                            "chave": chave,
+                            "locator": el,
+                            "href_inicial": href,
+                        }
+                    )
+        except Exception:
+            continue
 
     return opcoes
 
@@ -450,7 +485,6 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
     chave_op = opcao["chave"]
     alvo = opcao["locator"]
 
-    # Verifica href direto caso já seja URL externa válida
     href_ini = (opcao.get("href_inicial") or "").strip()
     if href_ini.startswith("http") and e_link_opcao_valido(href_ini, nome_op):
         dbg(f"[{perfil}] Opção '{nome_op}' já possui href direto: {href_ini}")
@@ -496,7 +530,6 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
                 if e_link_opcao_valido(ext, nome_op) and ext not in urls_vistas:
                     urls_vistas.append(ext)
 
-            # Se houver alguma aba aberta no próprio domínio steamgg que não seja a principal, checa e fecha
             for p_extra in list(context.pages):
                 if p_extra not in paginas_seguras:
                     u_ex = (p_extra.url or "").strip()
@@ -507,7 +540,6 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
                     except Exception:
                         pass
 
-            # Checa hooks JS e href atualizado do elemento
             try:
                 capt_js = page.evaluate("() => window.__STEAMGG_CAPTURED__ || []") or []
                 for c_u in capt_js:
@@ -523,11 +555,9 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
             except Exception:
                 pass
 
-            # Se a página principal navegou para fora do steamgg.net
             url_depois = (page.url or "").strip()
             if url_depois and url_depois != url_antes and e_link_opcao_valido(url_depois, nome_op):
                 dbg(f"[{perfil}] '{nome_op}' navegou para: {url_depois}")
-                # Volta para a página do jogo para continuar extraindo as demais opções
                 try:
                     page.goto(url_antes, wait_until="domcontentloaded", timeout=45000)
                     aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=30)
@@ -541,7 +571,6 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
                 dbg(f"[{perfil}] '{nome_op}' ({chave_op}) capturado na tentativa {tentativa}: {escolhido}")
                 return escolhido
 
-            # Garante foco na página do jogo após fechar anúncio
             try:
                 page.bring_to_front()
             except Exception:
@@ -639,7 +668,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                     perfil=perfil,
                     max_tentativas=8,
                 )
-                if link_cap:
+                if link_cap and e_link_opcao_valido(link_cap, op["nome"]):
                     dados["links"][chave] = link_cap
 
         except Exception as e:
@@ -664,13 +693,15 @@ def extrair_dados_steamgg(url_alvo, headless=False, perfis=("desktop", "mobile")
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    links_novos = {
-        normalizar_chave_opcao(k): v.strip()
-        for k, v in (dados.get("links") or {}).items()
-        if v and not url_invalida_ou_anuncio(v)
-    }
+    links_novos = {}
+    for k, v in (dados.get("links") or {}).items():
+        chave = normalizar_chave_opcao(k)
+        val = (v or "").strip()
+        if val and e_link_opcao_valido(val, chave):
+            links_novos[chave] = val
+
     if not links_novos:
-        print(f"⚠️ Nenhum link de opção capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+        print(f"⚠️ Nenhum link válido de opção capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
     ref = obter_ref_firebase(id_jogo)
@@ -678,11 +709,13 @@ def salvar_firebase(dados, modo="novo"):
     if not isinstance(atual, dict):
         atual = {}
 
-    links_antigos = {
-        normalizar_chave_opcao(k): v.strip()
-        for k, v in (atual.get("links") or {}).items()
-        if isinstance(atual.get("links"), dict) and v and not url_invalida_ou_anuncio(v)
-    }
+    links_antigos = {}
+    if isinstance(atual.get("links"), dict):
+        for k, v in atual.get("links").items():
+            chave = normalizar_chave_opcao(k)
+            val = (v or "").strip()
+            if val and e_link_opcao_valido(val, chave):
+                links_antigos[chave] = val
 
     if modo == "atualizar":
         if not atual:
