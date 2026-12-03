@@ -44,6 +44,8 @@ DOMINIOS_IGNORADOS = (
     "steamdb.info",
     "cdn-cgi",
     "challenges.cloudflare.com",
+    "chrome-error://",
+    "about:blank",
     "javascript:",
     "mailto:",
     "tel:",
@@ -107,22 +109,19 @@ HOOK_JANELA_JS = """() => {
     }
 
     try {
-        const desc = Object.getOwnPropertyDescriptor(window, 'location');
-        if (!desc || desc.configurable) {
-            const origAssign = window.location.assign ? window.location.assign.bind(window.location) : null;
-            if (origAssign) {
-                window.location.assign = function(u) {
-                    pushVal(u);
-                    return origAssign(u);
-                };
-            }
-            const origReplace = window.location.replace ? window.location.replace.bind(window.location) : null;
-            if (origReplace) {
-                window.location.replace = function(u) {
-                    pushVal(u);
-                    return origReplace(u);
-                };
-            }
+        const origAssign = window.location.assign ? window.location.assign.bind(window.location) : null;
+        if (origAssign) {
+            window.location.assign = function(u) {
+                pushVal(u);
+                return origAssign(u);
+            };
+        }
+        const origReplace = window.location.replace ? window.location.replace.bind(window.location) : null;
+        if (origReplace) {
+            window.location.replace = function(u) {
+                pushVal(u);
+                return origReplace(u);
+            };
         }
     } catch (_) {}
 }"""
@@ -280,13 +279,12 @@ def url_invalida_ou_anuncio(url):
 
 
 def e_link_opcao_valido(url, nome_opcao=""):
-    u = (url or "").strip()
+    u = (url or "").strip().rstrip('"\'\\),;>')
     if url_invalida_ou_anuncio(u):
         return False
     low = u.lower()
     chave = normalizar_chave_opcao(nome_opcao)
 
-    # Se conhecemos o host/alias da opção, exige que a URL contenha pelo menos um deles
     aliases = MAPA_ALIASES_HOST.get(chave)
     if aliases:
         return any(a in low for a in aliases)
@@ -409,6 +407,23 @@ def rolar_ate_download_here(page, perfil):
         pass
 
 
+def buscar_links_no_html_para_opcao(page, nome_opcao):
+    """Varre atributos, scripts e HTML da página atrás de URL real daquela opção."""
+    try:
+        html = page.content() or ""
+    except Exception:
+        html = ""
+    if not html:
+        return ""
+
+    candidatos = re.findall(r"https?://[^\s\"'<>\\]+", html)
+    for raw_url in candidatos:
+        limpo = raw_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
+        if e_link_opcao_valido(limpo, nome_opcao):
+            return limpo
+    return ""
+
+
 def descobrir_opcoes_download(page):
     """Retorna lista de dicts: [{'nome': 'GoFile', 'chave': 'gofile', 'locator': ...}, ...]"""
     opcoes = []
@@ -490,6 +505,11 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
         dbg(f"[{perfil}] Opção '{nome_op}' já possui href direto: {href_ini}")
         return href_ini
 
+    link_html_ini = buscar_links_no_html_para_opcao(page, nome_op)
+    if link_html_ini:
+        dbg(f"[{perfil}] Opção '{nome_op}' encontrada no HTML/DOM: {link_html_ini}")
+        return link_html_ini
+
     for tentativa in range(1, max_tentativas + 1):
         instalar_hooks_pagina(page)
         url_antes = page.url or ""
@@ -549,9 +569,20 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
                 pass
 
             try:
-                href_atual = (alvo.get_attribute("href") or "").strip()
-                if href_atual.startswith("http") and e_link_opcao_valido(href_atual, nome_op) and href_atual not in urls_vistas:
-                    urls_vistas.append(href_atual)
+                attrs = alvo.evaluate(
+                    """el => {
+                        const res = [];
+                        for (const a of el.attributes || []) res.push(a.value);
+                        for (const child of el.querySelectorAll('*')) {
+                            for (const a of child.attributes || []) res.push(a.value);
+                        }
+                        return res;
+                    }"""
+                ) or []
+                for av in attrs:
+                    for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
+                        if e_link_opcao_valido(sub, nome_op) and sub not in urls_vistas:
+                            urls_vistas.append(sub)
             except Exception:
                 pass
 
