@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       url_jogo:
-        description: "URL do jogo no SteamGG (opcional)"
+        description: "Adicionar URL do jogo no SteamGG (opcional)"
         required: false
         default: ""
       modo:
-        description: "Modo de execução (novo ou atualizar)"
-        required: false
+        description: "Modo de execução"
+        type: choice
+        options:
+          - novo
+          - atualizar
+        required: true
         default: "novo"
-      force:
-        description: "Forçar gravação mesmo sem mudança (true/false)"
-        required: false
-        default: "false"
 
 jobs:
   extrair-steamgg:
@@ -45,19 +45,14 @@ jobs:
           HEADLESS: "false"
           DEBUG: "1"
         run: |
-          EXTRA_FLAGS=""
           if [ "${{ inputs.modo }}" = "atualizar" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS --atualizar"
+            MODO_FLAG="--atualizar"
           else
-            EXTRA_FLAGS="$EXTRA_FLAGS --novo"
-          fi
-
-          if [ "${{ inputs.force }}" = "true" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS --force"
+            MODO_FLAG="--novo"
           fi
 
           if [ -n "${{ inputs.url_jogo }}" ]; then
-            xvfb-run -a python steamgg/extrair_steamgg.py "${{ inputs.url_jogo }}" $EXTRA_FLAGS --ambos
+            xvfb-run -a python steamgg/extrair_steamgg.py "${{ inputs.url_jogo }}" $MODO_FLAG --force --ambos
           else
-            xvfb-run -a python steamgg/extrair_steamgg.py $EXTRA_FLAGS --ambos
+            xvfb-run -a python steamgg/extrair_steamgg.py $MODO_FLAG --ambos
           fi
