@@ -29,6 +29,10 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
     "zeilink.net",
+    "w3.org",
+    "dgoldsaidthewal.org",
+    "realintelligence360.com",
+    "tolstoycomments.com",
     "doubleclick.net",
     "googlesyndication",
     "google-analytics",
@@ -50,6 +54,17 @@ DOMINIOS_IGNORADOS = (
     "mailto:",
     "tel:",
 )
+
+MAPA_DOMINIOS_SERVIDOR = {
+    "filesyard": ("filesyard.com", "filesyard"),
+    "filekeeper": ("filekeeper.net", "filekeeper", "filek"),
+    "vikingfile": ("vikingfile.com", "vikingfile", "viking"),
+    "gofile": ("gofile.io", "gofile"),
+    "datanode": ("datanodes.to", "datanode", "datanodes"),
+    "akira": ("akirabox.com", "akirabox", "akira"),
+    "pixeldrain": ("pixeldrain.com", "pixeldrain"),
+    "buzzheavier": ("buzzheavier.com", "buzzheavier"),
+}
 
 HOOK_JANELA_JS = """() => {
     window.__REXA_CAPTURED__ = window.__REXA_CAPTURED__ || [];
@@ -163,31 +178,27 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-rexagames"
 
 
-def extrair_nome_e_extra_do_titulo(titulo_raw, corpo_texto, id_jogo):
-    """Puxa o nome limpo e o 'extra' que fica no título/cabeçalho (não usa linha 'run')."""
+def extrair_nome_e_extra(titulo_raw, corpo_texto, id_jogo):
     raw = re.sub(r"\s+", " ", (titulo_raw or "")).strip()
     raw_sem_site = re.sub(r"\s*[\|\-–—]\s*Rexa\s*Games.*$", "", raw, flags=re.IGNORECASE).strip()
     raw_sem_site = re.sub(r"\s*Free\s*Download.*$", "", raw_sem_site, flags=re.IGNORECASE).strip()
 
     extra = ""
-    # Ex.: "Forza Horizon 6 - Build 26910878" ou texto entre parênteses/colchetes no título
-    m_col = re.findall(r"\[([^\]]{2,80})\]|\(([^\)]{2,80})\)", raw_sem_site)
-    for g1, g2 in m_col:
-        cand = (g1 or g2 or "").strip()
-        if cand and not re.fullmatch(r"[Vv]?\d+(?:\.\d+)+", cand):
-            extra = cand
-            break
+    m_src = re.search(
+        r"\bSOURCE\s+([A-Za-z0-9_+.\- ]{2,35}?)(?=\s+(?:INSTALL\s+TYPE|PLATFORM|PUBLISHED|VERSION|BUILD|SIZE)\b|\n|$)",
+        corpo_texto or "",
+        flags=re.IGNORECASE,
+    )
+    if m_src:
+        extra = re.sub(r"\s+", " ", m_src.group(1)).strip()
 
-    if not extra and " - " in raw_sem_site:
-        partes = [p.strip() for p in raw_sem_site.split(" - ") if p.strip()]
-        if len(partes) > 1:
-            extra = " - ".join(partes[1:])[:120]
-
-    # Se não veio no título, checa SOURCE no painel (ex.: CSF + RUNE)
     if not extra:
-        m_src = re.search(r"\bSOURCE\s+([A-Za-z0-9_+.\-\s]{2,40})", corpo_texto or "", flags=re.IGNORECASE)
-        if m_src:
-            extra = re.sub(r"\s+", " ", m_src.group(1)).strip()
+        m_col = re.findall(r"\[([^\]]{2,60})\]|\(([^\)]{2,60})\)", raw_sem_site)
+        for g1, g2 in m_col:
+            cand = (g1 or g2 or "").strip()
+            if cand and not re.fullmatch(r"[Vv]?\d+(?:\.\d+)+", cand):
+                extra = cand
+                break
 
     nome = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", raw_sem_site)
     if " - " in nome:
@@ -200,14 +211,28 @@ def extrair_nome_e_extra_do_titulo(titulo_raw, corpo_texto, id_jogo):
     return nome, extra
 
 
-def extrair_versao(texto):
-    m = re.search(r"\bVERSION\s+([Vv]?\d+(?:\.\d+){0,4})\b", texto or "", flags=re.IGNORECASE)
-    if m:
-        v = m.group(1).strip()
+def extrair_versao_real(texto):
+    """Captura versão real (ex.: v498.592), evitando número de build genérico quando há versão com ponto."""
+    m_ver = re.search(
+        r"\bVERSION\s+([Vv]?\d+\.\d+(?:\.\d+){0,3})\b",
+        texto or "",
+        flags=re.IGNORECASE,
+    )
+    if m_ver:
+        v = m_ver.group(1).strip()
         return v if v.lower().startswith("v") else f"v{v}"
-    m2 = re.search(r"\b[Vv]\s*\d+(?:\.\d+){0,4}\b", texto or "")
-    if m2:
-        return re.sub(r"\s+", "", m2.group(0))
+
+    m_v_ponto = re.search(r"\b[Vv]\s*\d+\.\d+(?:\.\d+){0,3}\b", texto or "")
+    if m_v_ponto:
+        return re.sub(r"\s+", "", m_v_ponto.group(0))
+
+    m_any_ver = re.search(r"\bVERSION\s+([A-Za-z0-9._-]+)\b", texto or "", flags=re.IGNORECASE)
+    if m_any_ver:
+        v = m_any_ver.group(1).strip()
+        if v.isdigit():
+            return f"v{v}"
+        return v if v.lower().startswith("v") else f"v{v}"
+
     return ""
 
 
@@ -222,7 +247,8 @@ def extrair_peso_real(texto):
 
 
 def normalizar_chave_servidor(nome_srv):
-    limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (nome_srv or "").strip().lower()).strip("_")
+    base = re.sub(r"\s+\d+$", "", (nome_srv or "").strip())
+    limpo = re.sub(r"[^a-zA-Z0-9]+", "_", base.lower()).strip("_")
     return limpo or "servidor"
 
 
@@ -266,10 +292,37 @@ def url_invalida_ou_anuncio(url):
             "pixel",
             "beacon",
             "syndication",
+            "w3.org/2000/svg",
         )
     ):
         return True
     return False
+
+
+def url_pertence_ao_servidor(url, chave_servidor):
+    u = (url or "").strip().rstrip('"\'\\),;>')
+    if url_invalida_ou_anuncio(u):
+        return False
+    low = u.lower()
+    chave_limpa = chave_servidor.replace("onlinefix_", "")
+    aliases = MAPA_DOMINIOS_SERVIDOR.get(chave_limpa)
+    if aliases:
+        return any(a in low for a in aliases)
+    return chave_limpa in low
+
+
+def formatar_partes_servidor(urls):
+    """Formata lista de URLs limpas do mesmo servidor em parte_1, parte_2... ou string única."""
+    unicas = []
+    for u in urls:
+        limpo = (u or "").strip()
+        if limpo and not url_invalida_ou_anuncio(limpo) and limpo not in unicas:
+            unicas.append(limpo)
+    if not unicas:
+        return None
+    if len(unicas) == 1:
+        return unicas[0]
+    return {f"parte_{idx + 1}": link for idx, link in enumerate(unicas)}
 
 
 def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
@@ -363,8 +416,7 @@ def aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=50)
 
 
 def clicar_com_ate_2_anuncios(alvo, page, context, paginas_seguras, perfil="desktop"):
-    """Clica no alvo lidando com até 2 pop-ups/anúncios."""
-    for passo in range(1, 4):
+    for _ in range(1, 4):
         try:
             alvo.scroll_into_view_if_needed(timeout=5000)
             box = alvo.bounding_box()
@@ -395,13 +447,11 @@ def clicar_com_ate_2_anuncios(alvo, page, context, paginas_seguras, perfil="desk
         except Exception:
             pass
 
-        # Se abriu uma aba zeilink.net, retorna essa página
         for p in list(context.pages):
             if "zeilink.net" in (p.url or "").lower():
                 paginas_seguras.add(p)
                 return p
 
-        # Se a própria página navegou para zeilink.net
         if "zeilink.net" in (page.url or "").lower():
             return page
 
@@ -409,7 +459,6 @@ def clicar_com_ate_2_anuncios(alvo, page, context, paginas_seguras, perfil="desk
 
 
 def confirmar_aviso_zeilink_se_houver(zpage, perfil="desktop"):
-    """Marca checkbox de compreensão se existir no ZeiLink."""
     try:
         chk = zpage.locator("input[type='checkbox']").first
         if chk.count() > 0 and chk.is_visible() and not chk.is_checked():
@@ -420,14 +469,12 @@ def confirmar_aviso_zeilink_se_houver(zpage, perfil="desktop"):
         pass
 
 
-def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="desktop"):
-    """Abre cada aba de servidor (Filesyard, FileKeeper, Vikingfile, etc.) e extrai os links finais."""
+def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="desktop", prefixo=""):
     confirmar_aviso_zeilink_se_houver(zpage, perfil)
     zpage.wait_for_timeout(1000)
 
     resultados = {}
 
-    # Coleta abas/botões de servidores disponíveis
     abas_loc = zpage.locator("button, [role='tab'], a")
     nomes_servidores = []
     for i in range(abas_loc.count()):
@@ -446,12 +493,9 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                 "download",
                 "compreendo, vou verificar antes de descarregar",
             ):
-                if any(
-                    k in txt_base.lower()
-                    for k in ("filesyard", "filekeeper", "filek", "viking", "gofile", "datanode", "akira", "pixeldrain", "buzzheavier", "mega", "mediafire")
-                ):
-                    if txt_base not in nomes_servidores:
-                        nomes_servidores.append(txt_base)
+                chave_cand = normalizar_chave_servidor(txt_base)
+                if chave_cand in MAPA_DOMINIOS_SERVIDOR and txt_base not in nomes_servidores:
+                    nomes_servidores.append(txt_base)
         except Exception:
             continue
 
@@ -459,10 +503,10 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         nomes_servidores = ["servidor_principal"]
 
     for srv_nome in nomes_servidores:
-        chave_srv = normalizar_chave_servidor(srv_nome)
+        chave_base = normalizar_chave_servidor(srv_nome)
+        chave_srv = f"{prefixo}_{chave_base}" if prefixo else chave_base
         urls_srv = []
 
-        # Tenta clicar na aba do servidor se ela existir
         if srv_nome != "servidor_principal":
             try:
                 tab = zpage.get_by_text(srv_nome, exact=False).first
@@ -472,19 +516,17 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 pass
 
-        # Varre links diretos já presentes no DOM/HTML da aba ativa
         try:
             html = zpage.content() or ""
             for m_url in re.findall(r"https?://[^\s\"'<>\\]+", html):
                 limpo = m_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
-                if not url_invalida_ou_anuncio(limpo) and limpo not in urls_srv:
+                if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in urls_srv:
                     urls_srv.append(limpo)
         except Exception:
             pass
 
-        # Clica nos botões de download/cópia das partes (até 2 anúncios) para capturar URLs reais
         btns_dl = zpage.locator("button, a").filter(has_text=re.compile(r"descarregar|download|copy|copiar", re.I))
-        qtd_btns = min(btns_dl.count(), 6)
+        qtd_btns = min(btns_dl.count(), 8)
         for idx in range(qtd_btns):
             btn = btns_dl.nth(idx)
             try:
@@ -495,26 +537,26 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                     continue
 
                 href_b = (btn.get_attribute("href") or "").strip()
-                if href_b.startswith("http") and not url_invalida_ou_anuncio(href_b) and href_b not in urls_srv:
+                if href_b.startswith("http") and url_pertence_ao_servidor(href_b, chave_srv) and href_b not in urls_srv:
                     urls_srv.append(href_b)
 
                 urls_capt_clique = []
 
                 def _on_req(req):
                     u = (req.url or "").strip()
-                    if not url_invalida_ou_anuncio(u) and u not in urls_capt_clique:
+                    if url_pertence_ao_servidor(u, chave_srv) and u not in urls_capt_clique:
                         urls_capt_clique.append(u)
 
                 def _on_resp(resp):
                     u = (resp.url or "").strip()
                     loc = (resp.headers.get("location") or "").strip()
                     for cand in (u, loc):
-                        if cand and not url_invalida_ou_anuncio(cand) and cand not in urls_capt_clique:
+                        if cand and url_pertence_ao_servidor(cand, chave_srv) and cand not in urls_capt_clique:
                             urls_capt_clique.append(cand)
 
                 def _on_dl(dl):
                     u = (dl.url or "").strip()
-                    if not url_invalida_ou_anuncio(u) and u not in urls_capt_clique:
+                    if url_pertence_ao_servidor(u, chave_srv) and u not in urls_capt_clique:
                         urls_capt_clique.append(u)
                     try:
                         dl.cancel()
@@ -530,7 +572,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                     for p_ext in list(context.pages):
                         if p_ext not in paginas_seguras:
                             u_ex = (p_ext.url or "").strip()
-                            if not url_invalida_ou_anuncio(u_ex) and u_ex not in urls_srv:
+                            if url_pertence_ao_servidor(u_ex, chave_srv) and u_ex not in urls_srv:
                                 urls_srv.append(u_ex)
                             try:
                                 p_ext.close()
@@ -549,10 +591,11 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 continue
 
-        if urls_srv:
-            # Guarda o primeiro ou lista se houver múltiplas partes
-            resultados[chave_srv] = urls_srv[0] if len(urls_srv) == 1 else urls_srv
-            dbg(f"[{perfil}] Servidor '{srv_nome}' ({chave_srv}) -> {len(urls_srv)} link(s) capturado(s).")
+        formatado = formatar_partes_servidor(urls_srv)
+        if formatado:
+            resultados[chave_srv] = formatado
+            qtd_fmt = len(formatado) if isinstance(formatado, dict) else 1
+            dbg(f"[{perfil}] Servidor '{srv_nome}' ({chave_srv}) -> {qtd_fmt} link(s)/parte(s) válido(s).")
 
     return resultados
 
@@ -606,18 +649,12 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 titulo = (h1.inner_text() or "").strip()
 
             corpo = page.inner_text("body") or ""
-            nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(titulo or page.title(), corpo, id_jogo)
+            nome_limpo, extra_val = extrair_nome_e_extra(titulo or page.title(), corpo, id_jogo)
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
-            dados["versao"] = extrair_versao(corpo)
+            dados["versao"] = extrair_versao_real(corpo)
             dados["tamanho"] = extrair_peso_real(corpo)
 
-            dbg(
-                f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', "
-                f"tamanho='{dados['tamanho']}', extra='{dados['extra']}'"
-            )
-
-            # Passo 1: clicar no botão Download da página do jogo
             btn_dl = page.get_by_role("button", name=re.compile(r"^download$", re.I)).first
             if btn_dl.count() == 0:
                 btn_dl = page.locator("a, button").filter(has_text=re.compile(r"\bdownload\b", re.I)).first
@@ -627,24 +664,37 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 clicar_com_ate_2_anuncios(btn_dl, page, context, paginas_seguras, perfil)
                 page.wait_for_timeout(800)
 
-            # Passo 2: dentro do modal (ex.: Direct Download / OnlineFix Download), abrir ZeiLink e extrair links finais
+            corpo_modal = page.inner_text("body") or ""
+            if not dados["versao"]:
+                dados["versao"] = extrair_versao_real(corpo_modal)
+            if not dados["extra"]:
+                _, extra_mod = extrair_nome_e_extra(titulo, corpo_modal, id_jogo)
+                dados["extra"] = extra_mod
+
+            dbg(
+                f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', "
+                f"tamanho='{dados['tamanho']}', extra='{dados['extra']}'"
+            )
+
             botoes_modal = [
-                ("direct", page.get_by_text("Direct Download", exact=False).first),
+                ("", page.get_by_text("Direct Download", exact=False).first),
                 ("onlinefix", page.get_by_text("OnlineFix Download", exact=False).first),
             ]
 
             for prefixo, alvo_mod in botoes_modal:
                 try:
                     if alvo_mod.count() > 0 and alvo_mod.is_visible():
-                        dbg(f"[{perfil}] Clicando em '{prefixo}' no modal...")
+                        rotulo = prefixo or "direct"
+                        dbg(f"[{perfil}] Clicando em '{rotulo}' no modal...")
                         zpage = clicar_com_ate_2_anuncios(alvo_mod, page, context, paginas_seguras, perfil)
                         if zpage != page:
                             instalar_hooks_pagina(zpage)
                             aguardar_cloudflare(zpage, context, paginas_seguras, perfil, max_segundos=40)
-                        links_zeilink = extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil)
+                        links_zeilink = extrair_links_finais_no_zeilink(
+                            zpage, context, paginas_seguras, perfil, prefixo=prefixo
+                        )
                         for k_srv, v_srv in links_zeilink.items():
-                            chave_final = k_srv if prefixo == "direct" else f"{prefixo}_{k_srv}"
-                            dados["links"][chave_final] = v_srv
+                            dados["links"][k_srv] = v_srv
                         if zpage != page:
                             try:
                                 zpage.close()
@@ -653,7 +703,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                                 pass
                             page.bring_to_front()
                 except Exception as e:
-                    dbg(f"[{perfil}] Aviso ao processar '{prefixo}': {e}")
+                    dbg(f"[{perfil}] Aviso ao processar '{prefixo or 'direct'}': {e}")
 
         except Exception as e:
             print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
@@ -675,25 +725,43 @@ def extrair_dados_rexagames(url_alvo, headless=False, perfis=("desktop", "mobile
     return ultimo_resultado
 
 
-def _normalizar_valor_link(v):
-    if isinstance(v, list):
-        limpos = [str(x).strip() for x in v if x and not url_invalida_ou_anuncio(str(x).strip())]
-        return limpos[0] if len(limpos) == 1 else limpos
-    if isinstance(v, str) and v.strip() and not url_invalida_ou_anuncio(v.strip()):
-        return v.strip()
-    return None
+def _sanitizar_links(links_dict):
+    limpos = {}
+    for k, v in (links_dict or {}).items():
+        chave = normalizar_chave_servidor(k)
+        if isinstance(v, dict):
+            partes_ok = {}
+            idx_parte = 1
+            for _, sub_u in v.items():
+                u_str = str(sub_u or "").strip()
+                if url_pertence_ao_servidor(u_str, chave):
+                    partes_ok[f"parte_{idx_parte}"] = u_str
+                    idx_parte += 1
+            if partes_ok:
+                limpos[chave] = partes_ok if len(partes_ok) > 1 else partes_ok["parte_1"]
+        elif isinstance(v, list):
+            partes_ok = {}
+            idx_parte = 1
+            for sub_u in v:
+                u_str = str(sub_u or "").strip()
+                if url_pertence_ao_servidor(u_str, chave):
+                    partes_ok[f"parte_{idx_parte}"] = u_str
+                    idx_parte += 1
+            if partes_ok:
+                limpos[chave] = partes_ok if len(partes_ok) > 1 else partes_ok["parte_1"]
+        elif isinstance(v, str):
+            u_str = v.strip()
+            if url_pertence_ao_servidor(u_str, chave):
+                limpos[chave] = u_str
+    return limpos
 
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    links_novos = {}
-    for k, v in (dados.get("links") or {}).items():
-        val_norm = _normalizar_valor_link(v)
-        if val_norm:
-            links_novos[normalizar_chave_servidor(k)] = val_norm
+    links_novos = _sanitizar_links(dados.get("links") or {})
 
     if not links_novos:
-        print(f"⚠️ Nenhum link final capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+        print(f"⚠️ Nenhum link final válido capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
     ref = obter_ref_firebase(id_jogo)
@@ -701,12 +769,7 @@ def salvar_firebase(dados, modo="novo"):
     if not isinstance(atual, dict):
         atual = {}
 
-    links_antigos = {}
-    if isinstance(atual.get("links"), dict):
-        for k, v in atual.get("links").items():
-            val_norm = _normalizar_valor_link(v)
-            if val_norm:
-                links_antigos[normalizar_chave_servidor(k)] = val_norm
+    links_antigos = _sanitizar_links(atual.get("links") or {})
 
     if modo == "atualizar":
         if not atual:
