@@ -408,7 +408,6 @@ def rolar_ate_download_here(page, perfil):
 
 
 def buscar_links_no_html_para_opcao(page, nome_opcao):
-    """Varre atributos, scripts e HTML da página atrás de URL real daquela opção."""
     try:
         html = page.content() or ""
     except Exception:
@@ -425,7 +424,6 @@ def buscar_links_no_html_para_opcao(page, nome_opcao):
 
 
 def descobrir_opcoes_download(page):
-    """Retorna lista de dicts: [{'nome': 'GoFile', 'chave': 'gofile', 'locator': ...}, ...]"""
     opcoes = []
     nomes_vistos = set()
 
@@ -488,14 +486,14 @@ def clicar_uma_vez(alvo, page, perfil="desktop"):
                 return
             except Exception:
                 pass
-        page.mouse.move(cx, cy, steps=10)
-        page.wait_for_timeout(random.randint(120, 240))
+        page.mouse.move(cx, cy, steps=8)
+        page.wait_for_timeout(random.randint(100, 200))
         page.mouse.click(cx, cy)
     else:
         alvo.evaluate("el => el.click()")
 
 
-def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil="desktop", max_tentativas=8):
+def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil="desktop", max_tentativas=14):
     nome_op = opcao["nome"]
     chave_op = opcao["chave"]
     alvo = opcao["locator"]
@@ -543,7 +541,7 @@ def capturar_opcao_com_tentativas(opcao, page, context, paginas_seguras, perfil=
         try:
             dbg(f"[{perfil}] Opção '{nome_op}' -> tentativa {tentativa}/{max_tentativas}...")
             clicar_uma_vez(alvo, page, perfil=perfil)
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1100)
 
             abas_externas = fechar_abas_anuncio(context, paginas_seguras, perfil)
             for ext in abas_externas:
@@ -697,7 +695,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                     context,
                     paginas_seguras,
                     perfil=perfil,
-                    max_tentativas=8,
+                    max_tentativas=14,
                 )
                 if link_cap and e_link_opcao_valido(link_cap, op["nome"]):
                     dados["links"][chave] = link_cap
