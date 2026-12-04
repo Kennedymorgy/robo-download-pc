@@ -208,8 +208,18 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-rexagames"
 
 
+def _sanitizar_extra(extra_val):
+    e = re.sub(r"\s+", " ", (extra_val or "")).strip(" +-/|")
+    if not e:
+        return ""
+    low = e.lower()
+    if low in ("build your", "csf + rune", "rune", "csf") or low.startswith("build your"):
+        return ""
+    return e
+
+
 def _extrair_trecho_extra_titulo(titulo_limpo):
-    """Puxa apenas o 'extra' real que fica no título (ex.: ALL DLCs + Online), sem ler descrição."""
+    """Puxa apenas o 'extra' real que fica no título (ex.: ALL DLCs + Online)."""
     t = re.sub(r"\s+", " ", (titulo_limpo or "")).strip()
     if not t:
         return ""
@@ -221,22 +231,23 @@ def _extrair_trecho_extra_titulo(titulo_limpo):
         if not conteudo:
             continue
         sem_ver = re.sub(r"\b[Vv]?\d+(?:\.\d+){0,4}\s*\+?\s*", "", conteudo).strip(" +-/|")
-        if sem_ver and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", sem_ver):
-            return sem_ver
+        limpo = _sanitizar_extra(sem_ver)
+        if limpo and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", limpo):
+            return limpo
 
-    # 2) Caso não tenha parênteses, só aceita termos típicos de edição/DLC/Online no próprio título
+    # 2) Se não houver parênteses, procura apenas DLCs / Online / OnlineFix no próprio título
     m_ext = re.search(
         r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*(?:all\s+)?dlcs?)?)\b",
         t,
         flags=re.IGNORECASE,
     )
     if m_ext:
-        return re.sub(r"\s+", " ", m_ext.group(1)).strip()
+        return _sanitizar_extra(m_ext.group(1))
 
     return ""
 
 
-def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
+def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, tags_topo=""):
     extra = ""
     nome = ""
 
@@ -265,10 +276,16 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
         if nome and extra:
             break
 
+    # Se não veio nos parênteses do título, checa tags curtas no cabeçalho do jogo (ex.: Online)
+    if not extra and tags_topo:
+        m_tag = re.search(r"\b((?:all\s+)?dlcs?|online(?:\s*fix)?)\b", tags_topo, flags=re.IGNORECASE)
+        if m_tag:
+            extra = _sanitizar_extra(m_tag.group(1))
+
     if not nome:
         nome = id_jogo.replace("-", " ").title()
 
-    return nome, extra
+    return nome, _sanitizar_extra(extra)
 
 
 def extrair_versao_real(texto):
@@ -765,8 +782,10 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 og_title = (og.get_attribute("content") or "").strip()
 
             corpo = page.inner_text("body") or ""
+            linhas_topo = " ".join([l.strip() for l in corpo.splitlines() if l.strip()][:12])
+
             nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(
-                [og_title, titulo_aba, titulo_h1], id_jogo
+                [og_title, titulo_aba, titulo_h1], id_jogo, tags_topo=linhas_topo
             )
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
@@ -914,9 +933,10 @@ def salvar_firebase(dados, modo="novo"):
         tamanho_antigo = atual.get("tamanho") or ""
         mudou_tamanho = bool(tamanho_novo and tamanho_novo != tamanho_antigo)
 
-        extra_novo = dados.get("extra") or atual.get("extra") or ""
-        extra_antigo = atual.get("extra") or ""
-        mudou_extra = bool(extra_novo and extra_novo != extra_antigo)
+        extra_extraido = _sanitizar_extra(dados.get("extra") or "")
+        extra_antigo = _sanitizar_extra(atual.get("extra") or "")
+        extra_novo = extra_extraido if extra_extraido else extra_antigo
+        mudou_extra = extra_novo != extra_antigo
 
         if not mudou_link and not mudou_versao and not mudou_tamanho and not mudou_extra and not FORCE_UPDATE:
             print(f"⏩ '{id_jogo}' sem alteração de links, versão ou peso. Links mantidos.", flush=True)
@@ -929,8 +949,7 @@ def salvar_firebase(dados, modo="novo"):
             payload["versao"] = versao_nova
         if tamanho_novo:
             payload["tamanho"] = tamanho_novo
-        if extra_novo:
-            payload["extra"] = extra_novo
+        payload["extra"] = extra_novo
         payload["url_origem"] = dados.get("url_origem") or atual.get("url_origem") or ""
         payload["fonte"] = "rexagames"
 
@@ -943,11 +962,12 @@ def salvar_firebase(dados, modo="novo"):
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
         return True
 
+    extra_limpo = _sanitizar_extra(dados.get("extra") or "")
     payload = {
         "id": id_jogo,
         "nome": dados.get("nome") or atual.get("nome") or id_jogo,
         "versao": dados.get("versao") or atual.get("versao") or "",
-        "extra": dados.get("extra") or atual.get("extra") or "",
+        "extra": extra_limpo,
         "tamanho": dados.get("tamanho") or atual.get("tamanho") or "",
         "links": links_novos,
         "url_origem": dados["url_origem"],
