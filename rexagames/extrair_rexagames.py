@@ -208,12 +208,13 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-rexagames"
 
 
-def _extrair_trecho_extra(texto):
-    t = re.sub(r"\s+", " ", (texto or "")).strip()
+def _extrair_trecho_extra_titulo(titulo_limpo):
+    """Puxa apenas o 'extra' real que fica no título (ex.: ALL DLCs + Online), sem ler descrição."""
+    t = re.sub(r"\s+", " ", (titulo_limpo or "")).strip()
     if not t:
         return ""
 
-    # 1) Conteúdo dentro de (...) ou [...]
+    # 1) Conteúdo dentro de (...) ou [...] no título
     grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", t)
     for g1, g2 in grupos:
         conteudo = re.sub(r"\s+", " ", (g1 or g2 or "")).strip()
@@ -223,9 +224,9 @@ def _extrair_trecho_extra(texto):
         if sem_ver and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", sem_ver):
             return sem_ver
 
-    # 2) Padrões comuns de extra no título (DLCs, Online, OnlineFix, Build)
+    # 2) Caso não tenha parênteses, só aceita termos típicos de edição/DLC/Online no próprio título
     m_ext = re.search(
-        r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*(?:all\s+)?dlcs?)?|build\s+[A-Za-z0-9._-]+)\b",
+        r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*(?:all\s+)?dlcs?)?)\b",
         t,
         flags=re.IGNORECASE,
     )
@@ -235,7 +236,7 @@ def _extrair_trecho_extra(texto):
     return ""
 
 
-def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, corpo_texto=""):
+def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
     extra = ""
     nome = ""
 
@@ -248,7 +249,7 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, corpo_texto=""):
         limpo_dl = re.sub(r"\s*Free\s*Download.*$", "", limpo_site, flags=re.IGNORECASE).strip()
 
         if not extra:
-            extra = _extrair_trecho_extra(limpo_dl)
+            extra = _extrair_trecho_extra_titulo(limpo_dl)
 
         if not nome:
             sem_grupos = re.sub(r"\([^\)]*\)|\[[^\]]*\]", "", limpo_dl)
@@ -263,15 +264,6 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, corpo_texto=""):
 
         if nome and extra:
             break
-
-    # Fallback no topo do corpo caso o título da aba/h1 não traga os parênteses completos
-    if not extra and corpo_texto:
-        linhas_topo = [l.strip() for l in corpo_texto.splitlines() if l.strip()][:25]
-        for linha in linhas_topo:
-            cand = _extrair_trecho_extra(linha)
-            if cand and "csf" not in cand.lower() and "rune" not in cand.lower():
-                extra = cand
-                break
 
     if not nome:
         nome = id_jogo.replace("-", " ").title()
@@ -774,7 +766,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
 
             corpo = page.inner_text("body") or ""
             nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(
-                [og_title, titulo_aba, titulo_h1], id_jogo, corpo_texto=corpo
+                [og_title, titulo_aba, titulo_h1], id_jogo
             )
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
@@ -797,7 +789,6 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 _, extra_mod = extrair_nome_e_extra_do_titulo(
                     [page.locator('meta[property="og:title"]').first.get_attribute("content") or "", page.title() or "", titulo_h1],
                     id_jogo,
-                    corpo_texto=corpo_modal,
                 )
                 dados["extra"] = extra_mod
 
