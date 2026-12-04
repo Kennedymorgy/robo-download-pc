@@ -178,41 +178,44 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-rexagames"
 
 
-def extrair_nome_e_extra(titulo_raw, corpo_texto, id_jogo):
-    raw = re.sub(r"\s+", " ", (titulo_raw or "")).strip()
-    raw_sem_site = re.sub(r"\s*[\|\-–—]\s*Rexa\s*Games.*$", "", raw, flags=re.IGNORECASE).strip()
-    raw_sem_site = re.sub(r"\s*Free\s*Download.*$", "", raw_sem_site, flags=re.IGNORECASE).strip()
-
+def extrair_nome_e_extra_do_titulo(titulo_principal, titulo_aba, id_jogo):
+    """Puxa nome limpo e o 'extra' que fica no título (ex.: ALL DLCs + Online), sem pegar CSF + RUNE."""
+    candidatos_tit = [t.strip() for t in (titulo_aba or "", titulo_principal or "") if t and t.strip()]
     extra = ""
-    m_src = re.search(
-        r"\bSOURCE\s+([A-Za-z0-9_+.\- ]{2,35}?)(?=\s+(?:INSTALL\s+TYPE|PLATFORM|PUBLISHED|VERSION|BUILD|SIZE)\b|\n|$)",
-        corpo_texto or "",
-        flags=re.IGNORECASE,
-    )
-    if m_src:
-        extra = re.sub(r"\s+", " ", m_src.group(1)).strip()
+    nome = ""
 
-    if not extra:
-        m_col = re.findall(r"\[([^\]]{2,60})\]|\(([^\)]{2,60})\)", raw_sem_site)
-        for g1, g2 in m_col:
-            cand = (g1 or g2 or "").strip()
-            if cand and not re.fullmatch(r"[Vv]?\d+(?:\.\d+)+", cand):
-                extra = cand
+    for tit in candidatos_tit:
+        limpo_site = re.sub(r"\s*[\|\-–—]\s*Rexa\s*Games.*$", "", tit, flags=re.IGNORECASE).strip()
+        limpo_dl = re.sub(r"\s*Free\s*Download.*$", "", limpo_site, flags=re.IGNORECASE).strip()
+
+        # Procura conteúdo entre (...) ou [...] no título
+        grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", limpo_dl)
+        for g1, g2 in grupos:
+            conteudo = re.sub(r"\s+", " ", (g1 or g2 or "")).strip()
+            if not conteudo:
+                continue
+            # Remove a versão do trecho, mantendo DLCs / Online / etc.
+            sem_ver = re.sub(r"\b[Vv]?\d+(?:\.\d+){0,4}\s*\+?\s*", "", conteudo).strip(" +-/|")
+            if sem_ver and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", sem_ver):
+                extra = sem_ver
                 break
 
-    nome = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", raw_sem_site)
-    if " - " in nome:
-        nome = nome.split(" - ", 1)[0]
-    nome = re.sub(r"\s+", " ", nome).strip()
+        if not nome:
+            sem_grupos = re.sub(r"\([^\)]*\)|\[[^\]]*\]", "", limpo_dl)
+            sem_grupos = re.sub(r"\s+", " ", sem_grupos).strip(" -|–—")
+            if sem_grupos and sem_grupos.lower() not in ("rexagames", "rexa games", "just a moment...", "um momento..."):
+                nome = sem_grupos
 
-    if not nome or nome.lower() in ("rexagames", "rexa games", "just a moment...", "um momento..."):
+        if extra and nome:
+            break
+
+    if not nome:
         nome = id_jogo.replace("-", " ").title()
 
     return nome, extra
 
 
 def extrair_versao_real(texto):
-    """Captura versão real (ex.: v498.592), evitando número de build genérico quando há versão com ponto."""
     m_ver = re.search(
         r"\bVERSION\s+([Vv]?\d+\.\d+(?:\.\d+){0,3})\b",
         texto or "",
@@ -312,7 +315,6 @@ def url_pertence_ao_servidor(url, chave_servidor):
 
 
 def formatar_partes_servidor(urls):
-    """Formata lista de URLs limpas do mesmo servidor em parte_1, parte_2... ou string única."""
     unicas = []
     for u in urls:
         limpo = (u or "").strip()
@@ -512,10 +514,11 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                 tab = zpage.get_by_text(srv_nome, exact=False).first
                 if tab.count() > 0 and tab.is_visible():
                     clicar_com_ate_2_anuncios(tab, zpage, context, paginas_seguras, perfil)
-                    zpage.wait_for_timeout(800)
+                    zpage.wait_for_timeout(900)
             except Exception:
                 pass
 
+        # Varre HTML e atributos (href, data-url, data-link, onclick) da aba ativa
         try:
             html = zpage.content() or ""
             for m_url in re.findall(r"https?://[^\s\"'<>\\]+", html):
@@ -525,8 +528,28 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         except Exception:
             pass
 
+        try:
+            attrs_all = zpage.evaluate(
+                """() => {
+                    const out = [];
+                    for (const el of document.querySelectorAll('*')) {
+                        for (const a of el.attributes || []) {
+                            if (a.value && a.value.includes('http')) out.push(a.value);
+                        }
+                    }
+                    return out;
+                }"""
+            ) or []
+            for av in attrs_all:
+                for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
+                    limpo = sub.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
+                    if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in urls_srv:
+                        urls_srv.append(limpo)
+        except Exception:
+            pass
+
         btns_dl = zpage.locator("button, a").filter(has_text=re.compile(r"descarregar|download|copy|copiar", re.I))
-        qtd_btns = min(btns_dl.count(), 8)
+        qtd_btns = min(btns_dl.count(), 10)
         for idx in range(qtd_btns):
             btn = btns_dl.nth(idx)
             try:
@@ -643,16 +666,17 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=50)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
-            titulo = ""
+            titulo_h1 = ""
             h1 = page.locator("h1").first
             if h1.count() > 0:
-                titulo = (h1.inner_text() or "").strip()
+                titulo_h1 = (h1.inner_text() or "").strip()
+            titulo_aba = (page.title() or "").strip()
 
             corpo = page.inner_text("body") or ""
-            nome_limpo, extra_val = extrair_nome_e_extra(titulo or page.title(), corpo, id_jogo)
+            nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(titulo_h1, titulo_aba, id_jogo)
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
-            dados["versao"] = extrair_versao_real(corpo)
+            dados["versao"] = extrair_versao_real(corpo + "\n" + titulo_aba + "\n" + titulo_h1)
             dados["tamanho"] = extrair_peso_real(corpo)
 
             btn_dl = page.get_by_role("button", name=re.compile(r"^download$", re.I)).first
@@ -668,7 +692,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             if not dados["versao"]:
                 dados["versao"] = extrair_versao_real(corpo_modal)
             if not dados["extra"]:
-                _, extra_mod = extrair_nome_e_extra(titulo, corpo_modal, id_jogo)
+                _, extra_mod = extrair_nome_e_extra_do_titulo(titulo_h1, page.title() or "", id_jogo)
                 dados["extra"] = extra_mod
 
             dbg(
