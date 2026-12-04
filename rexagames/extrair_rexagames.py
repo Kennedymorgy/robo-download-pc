@@ -219,12 +219,10 @@ def _sanitizar_extra(extra_val):
 
 
 def _extrair_trecho_extra_titulo(titulo_limpo):
-    """Puxa apenas o 'extra' real que fica no título (ex.: ALL DLCs + Online)."""
     t = re.sub(r"\s+", " ", (titulo_limpo or "")).strip()
     if not t:
         return ""
 
-    # 1) Conteúdo dentro de (...) ou [...] no título
     grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", t)
     for g1, g2 in grupos:
         conteudo = re.sub(r"\s+", " ", (g1 or g2 or "")).strip()
@@ -235,7 +233,6 @@ def _extrair_trecho_extra_titulo(titulo_limpo):
         if limpo and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", limpo):
             return limpo
 
-    # 2) Se não houver parênteses, procura apenas DLCs / Online / OnlineFix no próprio título
     m_ext = re.search(
         r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*(?:all\s+)?dlcs?)?)\b",
         t,
@@ -276,7 +273,6 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, tags_topo=""):
         if nome and extra:
             break
 
-    # Se não veio nos parênteses do título, checa tags curtas no cabeçalho do jogo (ex.: Online)
     if not extra and tags_topo:
         m_tag = re.search(r"\b((?:all\s+)?dlcs?|online(?:\s*fix)?)\b", tags_topo, flags=re.IGNORECASE)
         if m_tag:
@@ -728,6 +724,20 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
     return resultados
 
 
+def _coletar_titulos_pagina(page):
+    candidatos = []
+    for s in [
+        page.title() or "",
+        page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else "",
+        page.locator('meta[property="og:title"]').first.get_attribute("content")
+        if page.locator('meta[property="og:title"]').count() > 0
+        else "",
+    ]:
+        if s and s.strip() and s.strip() not in candidatos:
+            candidatos.append(s.strip())
+    return candidatos
+
+
 def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
     id_jogo = gerar_id_jogo(url_alvo)
     dados = {
@@ -771,25 +781,22 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=50)
             fechar_abas_anuncio(context, paginas_seguras, perfil)
 
-            titulo_h1 = ""
-            h1 = page.locator("h1").first
-            if h1.count() > 0:
-                titulo_h1 = (h1.inner_text() or "").strip()
-            titulo_aba = (page.title() or "").strip()
-            og_title = ""
-            og = page.locator('meta[property="og:title"]').first
-            if og.count() > 0:
-                og_title = (og.get_attribute("content") or "").strip()
+            titulos_iniciais = _coletar_titulos_pagina(page)
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
+            titulos_apos_js = _coletar_titulos_pagina(page)
 
             corpo = page.inner_text("body") or ""
             linhas_topo = " ".join([l.strip() for l in corpo.splitlines() if l.strip()][:12])
 
             nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(
-                [og_title, titulo_aba, titulo_h1], id_jogo, tags_topo=linhas_topo
+                titulos_iniciais + titulos_apos_js, id_jogo, tags_topo=linhas_topo
             )
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
-            dados["versao"] = extrair_versao_real(corpo + "\n" + titulo_aba + "\n" + titulo_h1 + "\n" + og_title)
+            dados["versao"] = extrair_versao_real(corpo + "\n" + "\n".join(titulos_iniciais + titulos_apos_js))
             dados["tamanho"] = extrair_peso_real(corpo)
 
             btn_dl = page.get_by_role("button", name=re.compile(r"^download$", re.I)).first
@@ -797,6 +804,10 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 btn_dl = page.locator("a, button").filter(has_text=re.compile(r"\bdownload\b", re.I)).first
 
             if btn_dl.count() > 0:
+                if not dados["extra"]:
+                    _, extra_antes = extrair_nome_e_extra_do_titulo(_coletar_titulos_pagina(page), id_jogo)
+                    if extra_antes:
+                        dados["extra"] = extra_antes
                 dbg(f"[{perfil}] Clicando em Download na página do jogo...")
                 clicar_com_ate_2_anuncios(btn_dl, page, context, paginas_seguras, perfil)
                 page.wait_for_timeout(800)
@@ -805,10 +816,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             if not dados["versao"]:
                 dados["versao"] = extrair_versao_real(corpo_modal)
             if not dados["extra"]:
-                _, extra_mod = extrair_nome_e_extra_do_titulo(
-                    [page.locator('meta[property="og:title"]').first.get_attribute("content") or "", page.title() or "", titulo_h1],
-                    id_jogo,
-                )
+                _, extra_mod = extrair_nome_e_extra_do_titulo(_coletar_titulos_pagina(page), id_jogo)
                 dados["extra"] = extra_mod
 
             dbg(
