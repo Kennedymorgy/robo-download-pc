@@ -29,6 +29,9 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
     "zeilink.net",
+    "filekeeper.net",
+    "filekeeper",
+    "filek",
     "w3.org",
     "dgoldsaidthewal.org",
     "realintelligence360.com",
@@ -57,7 +60,6 @@ DOMINIOS_IGNORADOS = (
 
 MAPA_DOMINIOS_SERVIDOR = {
     "filesyard": ("filesyard.com", "filesyard"),
-    "filekeeper": ("filekeeper.net", "filekeeper", "filek"),
     "vikingfile": ("vikingfile.com", "vikingfile", "viking"),
     "fileditch": ("fileditch.com", "fileditch"),
     "datanodes": ("datanodes.to", "datanode", "datanodes"),
@@ -206,7 +208,34 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-rexagames"
 
 
-def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
+def _extrair_trecho_extra(texto):
+    t = re.sub(r"\s+", " ", (texto or "")).strip()
+    if not t:
+        return ""
+
+    # 1) Conteúdo dentro de (...) ou [...]
+    grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", t)
+    for g1, g2 in grupos:
+        conteudo = re.sub(r"\s+", " ", (g1 or g2 or "")).strip()
+        if not conteudo:
+            continue
+        sem_ver = re.sub(r"\b[Vv]?\d+(?:\.\d+){0,4}\s*\+?\s*", "", conteudo).strip(" +-/|")
+        if sem_ver and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", sem_ver):
+            return sem_ver
+
+    # 2) Padrões comuns de extra no título (DLCs, Online, OnlineFix, Build)
+    m_ext = re.search(
+        r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*(?:all\s+)?dlcs?)?|build\s+[A-Za-z0-9._-]+)\b",
+        t,
+        flags=re.IGNORECASE,
+    )
+    if m_ext:
+        return re.sub(r"\s+", " ", m_ext.group(1)).strip()
+
+    return ""
+
+
+def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo, corpo_texto=""):
     extra = ""
     nome = ""
 
@@ -219,24 +248,7 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
         limpo_dl = re.sub(r"\s*Free\s*Download.*$", "", limpo_site, flags=re.IGNORECASE).strip()
 
         if not extra:
-            grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", limpo_dl)
-            for g1, g2 in grupos:
-                conteudo = re.sub(r"\s+", " ", (g1 or g2 or "")).strip()
-                if not conteudo:
-                    continue
-                sem_ver = re.sub(r"\b[Vv]?\d+(?:\.\d+){0,4}\s*\+?\s*", "", conteudo).strip(" +-/|")
-                if sem_ver and not re.fullmatch(r"[Vv]?\d+(?:\.\d+){0,4}", sem_ver):
-                    extra = sem_ver
-                    break
-
-        if not extra:
-            m_ext = re.search(
-                r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*dlcs?)?|build\s+[A-Za-z0-9._-]+)\b",
-                limpo_dl,
-                flags=re.IGNORECASE,
-            )
-            if m_ext:
-                extra = re.sub(r"\s+", " ", m_ext.group(1)).strip()
+            extra = _extrair_trecho_extra(limpo_dl)
 
         if not nome:
             sem_grupos = re.sub(r"\([^\)]*\)|\[[^\]]*\]", "", limpo_dl)
@@ -251,6 +263,15 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
 
         if nome and extra:
             break
+
+    # Fallback no topo do corpo caso o título da aba/h1 não traga os parênteses completos
+    if not extra and corpo_texto:
+        linhas_topo = [l.strip() for l in corpo_texto.splitlines() if l.strip()][:25]
+        for linha in linhas_topo:
+            cand = _extrair_trecho_extra(linha)
+            if cand and "csf" not in cand.lower() and "rune" not in cand.lower():
+                extra = cand
+                break
 
     if not nome:
         nome = id_jogo.replace("-", " ").title()
@@ -351,6 +372,8 @@ def url_pertence_ao_servidor(url, chave_servidor):
         return False
     low = u.lower()
     chave_limpa = chave_servidor.replace("onlinefix_", "")
+    if chave_limpa in ("filekeeper", "filek"):
+        return False
     aliases = MAPA_DOMINIOS_SERVIDOR.get(chave_limpa)
     if aliases:
         return any(a in low for a in aliases)
@@ -559,7 +582,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                 tab = zpage.get_by_text(srv_nome, exact=False).first
                 if tab.count() > 0 and tab.is_visible():
                     clicar_com_ate_2_anuncios(tab, zpage, context, paginas_seguras, perfil)
-                    zpage.wait_for_timeout(1000)
+                    zpage.wait_for_timeout(900)
                     confirmar_aviso_zeilink_se_houver(zpage, perfil)
             except Exception:
                 pass
@@ -593,12 +616,12 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         except Exception:
             pass
 
-        # Clica nos botões de descarregar / copiar de cada parte para extrair os links reais
         btns_dl = zpage.locator("button, a").filter(
             has_text=re.compile(r"descarregar|download|copy|copiar", re.I)
         )
-        # Inclui também botões sem texto visível (ex.: ícone de copiar ao lado de Descarregar)
-        btns_icon_copy = zpage.locator("button[title*='copy' i], button[title*='copiar' i], button[aria-label*='copy' i], button[aria-label*='copiar' i]")
+        btns_icon_copy = zpage.locator(
+            "button[title*='copy' i], button[title*='copiar' i], button[aria-label*='copy' i], button[aria-label*='copiar' i]"
+        )
 
         alvos_clique = []
         for idx in range(min(btns_dl.count(), 14)):
@@ -751,7 +774,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
 
             corpo = page.inner_text("body") or ""
             nome_limpo, extra_val = extrair_nome_e_extra_do_titulo(
-                [og_title, titulo_aba, titulo_h1], id_jogo
+                [og_title, titulo_aba, titulo_h1], id_jogo, corpo_texto=corpo
             )
             dados["nome"] = nome_limpo
             dados["extra"] = extra_val
@@ -774,6 +797,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 _, extra_mod = extrair_nome_e_extra_do_titulo(
                     [page.locator('meta[property="og:title"]').first.get_attribute("content") or "", page.title() or "", titulo_h1],
                     id_jogo,
+                    corpo_texto=corpo_modal,
                 )
                 dados["extra"] = extra_mod
 
@@ -835,6 +859,8 @@ def _sanitizar_links(links_dict):
     limpos = {}
     for k, v in (links_dict or {}).items():
         chave = normalizar_chave_servidor(k)
+        if chave in ("filekeeper", "filek", "onlinefix_filekeeper", "onlinefix_filek"):
+            continue
         if isinstance(v, dict):
             partes_ok = {}
             idx_parte = 1
@@ -920,7 +946,7 @@ def salvar_firebase(dados, modo="novo"):
         ref.set(payload)
         print(
             f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | "
-            f"Tamanho: {payload.get('tamanho') or '-'} | Servidores: {len(links_finais)}",
+            f"Tamanho: {payload.get('tamanho') or '-'} | Extra: {payload.get('extra') or '-'} | Servidores: {len(links_finais)}",
             flush=True,
         )
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
@@ -944,7 +970,7 @@ def salvar_firebase(dados, modo="novo"):
     ref.set(payload)
     print(
         f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
-        f"Tamanho: {payload['tamanho'] or '-'} | Servidores: {len(payload['links'])}",
+        f"Tamanho: {payload['tamanho'] or '-'} | Extra: {payload['extra'] or '-'} | Servidores: {len(payload['links'])}",
         flush=True,
     )
     print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
