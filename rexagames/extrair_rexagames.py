@@ -59,8 +59,10 @@ MAPA_DOMINIOS_SERVIDOR = {
     "filesyard": ("filesyard.com", "filesyard"),
     "filekeeper": ("filekeeper.net", "filekeeper", "filek"),
     "vikingfile": ("vikingfile.com", "vikingfile", "viking"),
-    "gofile": ("gofile.io", "gofile"),
+    "fileditch": ("fileditch.com", "fileditch"),
+    "datanodes": ("datanodes.to", "datanode", "datanodes"),
     "datanode": ("datanodes.to", "datanode", "datanodes"),
+    "gofile": ("gofile.io", "gofile"),
     "akira": ("akirabox.com", "akirabox", "akira"),
     "pixeldrain": ("pixeldrain.com", "pixeldrain"),
     "buzzheavier": ("buzzheavier.com", "buzzheavier"),
@@ -68,34 +70,60 @@ MAPA_DOMINIOS_SERVIDOR = {
 
 HOOK_JANELA_JS = """() => {
     window.__REXA_CAPTURED__ = window.__REXA_CAPTURED__ || [];
-    const pushVal = (v) => {
+    window.__REXA_COPIED__ = window.__REXA_COPIED__ || [];
+    const pushVal = (arr, v) => {
         if (!v) return;
         const s = String(v).trim();
-        if (s.startsWith('http') && !window.__REXA_CAPTURED__.includes(s)) {
-            window.__REXA_CAPTURED__.push(s);
+        if (s.startsWith('http') && !arr.includes(s)) {
+            arr.push(s);
         }
     };
 
     const origOpen = window.open ? window.open.bind(window) : null;
     if (origOpen) {
         window.open = function(url, target, features) {
-            if (url) pushVal(url);
+            if (url) pushVal(window.__REXA_CAPTURED__, url);
             return origOpen(url, target, features);
         };
     }
 
     try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            const origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+            navigator.clipboard.writeText = function(txt) {
+                pushVal(window.__REXA_COPIED__, txt);
+                pushVal(window.__REXA_CAPTURED__, txt);
+                return origWrite(txt);
+            };
+        }
+    } catch (_) {}
+
+    try {
+        const origExec = document.execCommand ? document.execCommand.bind(document) : null;
+        if (origExec) {
+            document.execCommand = function(cmd, showUI, val) {
+                if (String(cmd).toLowerCase() === 'copy') {
+                    const sel = window.getSelection ? String(window.getSelection()) : '';
+                    const active = document.activeElement && (document.activeElement.value || document.activeElement.textContent);
+                    pushVal(window.__REXA_COPIED__, sel || active || '');
+                }
+                return origExec(cmd, showUI, val);
+            };
+        }
+    } catch (_) {}
+
+    try {
         const origAssign = window.location.assign ? window.location.assign.bind(window.location) : null;
         if (origAssign) {
             window.location.assign = function(u) {
-                pushVal(u);
+                pushVal(window.__REXA_CAPTURED__, u);
                 return origAssign(u);
             };
         }
         const origReplace = window.location.replace ? window.location.replace.bind(window.location) : null;
         if (origReplace) {
             window.location.replace = function(u) {
-                pushVal(u);
+                pushVal(window.__REXA_CAPTURED__, u);
                 return origReplace(u);
             };
         }
@@ -179,7 +207,6 @@ def gerar_id_jogo(url_origem):
 
 
 def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
-    """Puxa nome limpo e o 'extra' que fica no título (ex.: ALL DLCs + Online)."""
     extra = ""
     nome = ""
 
@@ -191,7 +218,6 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
         limpo_site = re.sub(r"\s*[\|\-–—]\s*Rexa\s*Games.*$", "", t, flags=re.IGNORECASE).strip()
         limpo_dl = re.sub(r"\s*Free\s*Download.*$", "", limpo_site, flags=re.IGNORECASE).strip()
 
-        # 1) Procura trecho entre (...) ou [...]
         if not extra:
             grupos = re.findall(r"\(([^\)]{2,120})\)|\[([^\]]{2,120})\]", limpo_dl)
             for g1, g2 in grupos:
@@ -203,7 +229,6 @@ def extrair_nome_e_extra_do_titulo(titulos_candidatos, id_jogo):
                     extra = sem_ver
                     break
 
-        # 2) Se não houver parênteses/colchetes, procura menção a DLC / Online / Build no título
         if not extra:
             m_ext = re.search(
                 r"\b((?:all\s+)?dlcs?(?:\s*\+\s*online)?|online(?:\s*fix)?(?:\s*\+\s*dlcs?)?|build\s+[A-Za-z0-9._-]+)\b",
@@ -382,6 +407,7 @@ def criar_contexto_rexagames(browser, perfil="desktop", url_referencia="https://
             timezone_id="Africa/Maputo",
             extra_http_headers=base_headers,
             accept_downloads=True,
+            permissions=["clipboard-read", "clipboard-write"],
         )
     else:
         ctx = browser.new_context(
@@ -395,6 +421,7 @@ def criar_contexto_rexagames(browser, perfil="desktop", url_referencia="https://
             timezone_id="Africa/Maputo",
             extra_http_headers=base_headers,
             accept_downloads=True,
+            permissions=["clipboard-read", "clipboard-write"],
         )
     try:
         ctx.add_init_script(HOOK_JANELA_JS)
@@ -566,19 +593,34 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         except Exception:
             pass
 
+        # Clica nos botões de descarregar / copiar de cada parte para extrair os links reais
         btns_dl = zpage.locator("button, a").filter(
             has_text=re.compile(r"descarregar|download|copy|copiar", re.I)
         )
-        qtd_btns = min(btns_dl.count(), 12)
-        for idx in range(qtd_btns):
-            btn = btns_dl.nth(idx)
-            try:
-                if not btn.is_visible():
-                    continue
-                txt_b = (btn.inner_text(timeout=600) or "").strip().lower()
-                if "todos" in txt_b or "all" in txt_b:
-                    continue
+        # Inclui também botões sem texto visível (ex.: ícone de copiar ao lado de Descarregar)
+        btns_icon_copy = zpage.locator("button[title*='copy' i], button[title*='copiar' i], button[aria-label*='copy' i], button[aria-label*='copiar' i]")
 
+        alvos_clique = []
+        for idx in range(min(btns_dl.count(), 14)):
+            b = btns_dl.nth(idx)
+            try:
+                if b.is_visible():
+                    txt_b = (b.inner_text(timeout=600) or "").strip().lower()
+                    if "todos" not in txt_b and "all" not in txt_b:
+                        alvos_clique.append(b)
+            except Exception:
+                continue
+
+        for idx in range(min(btns_icon_copy.count(), 14)):
+            b = btns_icon_copy.nth(idx)
+            try:
+                if b.is_visible():
+                    alvos_clique.append(b)
+            except Exception:
+                continue
+
+        for btn in alvos_clique:
+            try:
                 href_b = (btn.get_attribute("href") or "").strip()
                 if (
                     href_b.startswith("http")
@@ -616,6 +658,13 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
 
                 try:
                     clicar_com_ate_2_anuncios(btn, zpage, context, paginas_seguras, perfil)
+                    try:
+                        copiados_js = zpage.evaluate("() => window.__REXA_COPIED__ || []") or []
+                        for c_u in copiados_js:
+                            if url_pertence_ao_servidor(c_u, chave_srv) and c_u not in urls_capt_clique:
+                                urls_capt_clique.append(c_u)
+                    except Exception:
+                        pass
                     for p_ext in list(context.pages):
                         if p_ext not in paginas_seguras:
                             u_ex = (p_ext.url or "").strip()
