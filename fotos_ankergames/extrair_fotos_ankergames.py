@@ -205,7 +205,8 @@ def extrair_ankergames_imagens(id_jogo, nome_jogo="", headless=False, proxy_cfg=
 
             termo = (nome_jogo or slug_id.replace("-", " ")).strip()
             if termo:
-                url_busca = f"{ANKER_BASE_URL}/?s={re.sub(r'\\s+', '+', termo)}"
+                query_termo = re.sub(r"\s+", "+", termo)
+                url_busca = f"{ANKER_BASE_URL}/?s={query_termo}"
                 dbg(f"[Anker:{id_jogo}] Buscando por '{termo}'...")
                 page.goto(url_busca, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
@@ -281,7 +282,8 @@ def extrair_gamepcfull_imagens(id_jogo, nome_jogo="", url_origem="", headless=Fa
 
             termo = (nome_jogo or slug_id.replace("-", " ")).strip()
             if termo:
-                url_busca = f"{GAMEPCFULL_BASE_URL}/?s={re.sub(r'\\s+', '+', termo)}"
+                query_termo = re.sub(r"\s+", "+", termo)
+                url_busca = f"{GAMEPCFULL_BASE_URL}/?s={query_termo}"
                 dbg(f"[GamePCFull:{id_jogo}] Buscando por '{termo}'...")
                 page.goto(url_busca, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
@@ -351,7 +353,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             continue
         w = int(item.get("w") or 0)
         h = int(item.get("h") or 0)
-        # Evita ícones pequenos ou thumbnails minúsculos quando há imagens maiores
         if (w and w < 150) and (h and h < 120):
             continue
         vistas.add(u)
@@ -365,7 +366,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             }
         )
 
-    # Prioriza imagens maiores primeiro para evitar pegar faixa/thumb pequena
     ordenadas = sorted(
         [c for c in candidatas if not c["isOg"]],
         key=lambda x: (1 if x["inGallery"] else 0, (x["w"] or 0) * (x["h"] or 0)),
@@ -396,11 +396,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
 
 
 def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", headless=False):
-    """
-    Regras definidas:
-    - Capa (foto): prioridade máxima do AnkerGames (fallback GamePCFull se Anker não tiver).
-    - Screenshots: até 4 do GamePCFull + até 2 do AnkerGames (sem duplicar e sem exceder o teto).
-    """
     proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
 
     foto_anker, scrn_anker = "", []
@@ -424,7 +419,6 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", headless=False):
     screenshots_final = []
     vistas = set()
 
-    # 1) Até 4 screenshots do GamePCFull (prioridade principal)
     for u in scrn_gpc:
         if len(screenshots_final) >= MAX_SCRN_GAMEPCFULL:
             break
@@ -432,7 +426,6 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", headless=False):
             vistas.add(u)
             screenshots_final.append(u)
 
-    # 2) Até 2 screenshots do AnkerGames
     adicionadas_anker = 0
     for u in scrn_anker:
         if adicionadas_anker >= MAX_SCRN_ANKER:
@@ -442,7 +435,6 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", headless=False):
             screenshots_final.append(u)
             adicionadas_anker += 1
 
-    # Se um dos dois sites veio vazio, permite completar até 6 com o outro site disponível
     if len(screenshots_final) < (MAX_SCRN_GAMEPCFULL + MAX_SCRN_ANKER):
         for u in (scrn_gpc + scrn_anker):
             if len(screenshots_final) >= (MAX_SCRN_GAMEPCFULL + MAX_SCRN_ANKER):
