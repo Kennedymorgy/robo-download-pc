@@ -138,19 +138,12 @@ def carregar_urls_extras():
 
 
 def limpar_nome_busca(id_jogo, nome_jogo=""):
-    """
-    Extrai o nome comum limpo do jogo sem 'free download', códigos finais ('2o', '3b'),
-    tags de grupo ('elamigos', 'rune') ou subtítulos secundários após '/'.
-    Ex: 'fifa-17-free-download-2o' -> 'FIFA 17'
-        'need-for-speed-most-wanted-limited-edition-free-download-3b' -> 'Need For Speed Most Wanted'
-    """
     fonte = (nome_jogo or "").strip()
     if fonte:
         fonte = re.split(r"[/\[\(]", fonte)[0].strip()
     else:
         fonte = (id_jogo or "").replace("-", " ").strip()
 
-    # Remove sufixos comuns de ID/título
     fonte = re.sub(
         r"\b(?:free\s*download|download\s*free|full\s*game|pc\s*game|limited\s*edition|deluxe\s*edition|ultimate\s*edition|elamigos|rune|goldberg|fitgirl|dodi|repack)\b.*$",
         "",
@@ -158,7 +151,6 @@ def limpar_nome_busca(id_jogo, nome_jogo=""):
         flags=re.IGNORECASE,
     ).strip()
 
-    # Remove código curto solto no fim (ex: "2o", "3b")
     fonte = re.sub(r"\b\d+[a-z]{1,2}\b$", "", fonte, flags=re.IGNORECASE).strip()
     fonte = re.sub(r"\s+", " ", fonte).strip(" -|–—")
     return fonte or (id_jogo or "").replace("-", " ").strip()
@@ -239,7 +231,8 @@ def rolar_pagina_inteira(page):
             y = int((altura_total * i) / passos)
             page.evaluate(f"() => window.scrollTo(0, {y})")
             page.wait_for_timeout(250)
-        page.wait_for_timeout(900)
+        page.evaluate("() => window.scrollTo(0, 0)")
+        page.wait_for_timeout(600)
     except Exception:
         pass
 
@@ -275,67 +268,71 @@ def buscar_no_ankergames(page, id_jogo, nome_jogo):
     if not termo:
         return ""
 
-    # 1) Tenta rotas diretas de pesquisa do AnkerGames
-    for rota in (
-        f"{ANKER_BASE_URL}/search?q={quote_plus(termo)}",
-        f"{ANKER_BASE_URL}/games?search={quote_plus(termo)}",
-    ):
-        try:
-            dbg(f"[Anker:{id_jogo}] Buscando via URL: {rota}")
-            page.goto(rota, wait_until="domcontentloaded", timeout=60000)
-            aguardar_bloqueio_se_houver(page)
-            page.wait_for_timeout(1200)
-
-            links = page.locator("a[href*='/game/']")
-            total = min(links.count(), 12)
-            for i in range(total):
-                el = links.nth(i)
-                href = el.get_attribute("href") or ""
-                txt = el.inner_text() or ""
-                if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
-                    return urljoin(ANKER_BASE_URL, href)
-        except Exception:
-            pass
-
-    # 2) Fallback: abre a home e clica na lupa do topo para abrir o input visível
     try:
-        dbg(f"[Anker:{id_jogo}] Abrindo home para pesquisar '{termo}' na lupa...")
+        dbg(f"[Anker:{id_jogo}] Abrindo home para pesquisar '{termo}'...")
         page.goto(ANKER_BASE_URL, wait_until="domcontentloaded", timeout=60000)
         aguardar_bloqueio_se_houver(page)
+        page.wait_for_timeout(1200)
 
-        # Clica nos botões do header/navbar até surgir um input visível de busca
-        botoes_topo = page.locator("header button, nav button")
-        for idx_b in range(min(botoes_topo.count(), 6)):
-            try:
-                botoes_topo.nth(idx_b).click(timeout=1500)
-                page.wait_for_timeout(400)
-                inp_vis = page.locator("input:visible").first
-                if inp_vis.count() > 0:
-                    placeholder = (inp_vis.get_attribute("placeholder") or "").lower()
-                    if "genre" not in placeholder:
-                        inp_vis.fill(termo)
-                        page.wait_for_timeout(1200)
-                        links = page.locator("a[href*='/game/']:visible")
-                        for i in range(min(links.count(), 10)):
-                            el = links.nth(i)
-                            href = el.get_attribute("href") or ""
-                            txt = el.inner_text() or ""
-                            if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
-                                return urljoin(ANKER_BASE_URL, href)
-                        inp_vis.press("Enter")
-                        page.wait_for_timeout(1800)
-                        links2 = page.locator("a[href*='/game/']")
-                        for i in range(min(links2.count(), 10)):
-                            el = links2.nth(i)
-                            href = el.get_attribute("href") or ""
-                            txt = el.inner_text() or ""
-                            if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
-                                return urljoin(ANKER_BASE_URL, href)
+        # Tenta clicar na lupa/botão de busca no topo da página
+        clicou_busca = False
+        for sel in (
+            "header button:has(svg)",
+            "nav button:has(svg)",
+            "button[aria-label*='search' i]",
+            "button[aria-label*='buscar' i]",
+            "[class*='search'] button",
+        ):
+            botoes = page.locator(sel)
+            for idx in range(min(botoes.count(), 5)):
+                b = botoes.nth(idx)
+                try:
+                    if b.is_visible():
+                        b.click(timeout=2000)
+                        page.wait_for_timeout(500)
+                        clicou_busca = True
                         break
+                except Exception:
+                    continue
+            if clicou_busca:
+                break
+
+        # Procura qualquer input de busca visível que não seja o de gêneros
+        inputs = page.locator("input:visible")
+        for idx in range(inputs.count()):
+            inp = inputs.nth(idx)
+            ph = (inp.get_attribute("placeholder") or "").lower()
+            al = (inp.get_attribute("aria-label") or "").lower()
+            if "genre" in ph or "genre" in al:
+                continue
+            try:
+                inp.click(timeout=2000)
+                inp.fill(termo)
+                page.wait_for_timeout(1500)
+
+                links = page.locator("a[href*='/game/']:visible")
+                for i in range(min(links.count(), 12)):
+                    el = links.nth(i)
+                    href = el.get_attribute("href") or ""
+                    txt = el.inner_text() or ""
+                    if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
+                        return urljoin(ANKER_BASE_URL, href)
+
+                inp.press("Enter")
+                page.wait_for_timeout(2000)
+
+                links2 = page.locator("a[href*='/game/']")
+                for i in range(min(links2.count(), 12)):
+                    el = links2.nth(i)
+                    href = el.get_attribute("href") or ""
+                    txt = el.inner_text() or ""
+                    if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
+                        return urljoin(ANKER_BASE_URL, href)
+                break
             except Exception:
                 continue
     except Exception as e:
-        dbg(f"[Anker:{id_jogo}] Aviso na busca UI: {e}")
+        dbg(f"[Anker:{id_jogo}] Aviso na busca: {e}")
 
     return ""
 
@@ -345,7 +342,6 @@ def buscar_no_gamepcfull(page, id_jogo, nome_jogo):
     if not termo:
         return ""
 
-    # 1) Pesquisa padrão WordPress (?s=termo+limpo)
     try:
         url_s = f"{GAMEPCFULL_BASE_URL}/?s={quote_plus(termo)}"
         dbg(f"[GamePCFull:{id_jogo}] Buscando via URL: {url_s}")
@@ -529,7 +525,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
                 };
             });
 
-            // Extrai imagens dentro de <noscript> (comum em temas WordPress lazy-load)
             const noscriptUrls = [];
             document.querySelectorAll('article noscript, main noscript, .entry-content noscript').forEach(ns => {
                 const html = ns.innerHTML || '';
@@ -540,7 +535,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
                 });
             });
 
-            // Links diretos para imagens no conteúdo
             const anchorImgs = Array.from(document.querySelectorAll('article a[href], main a[href], .entry-content a[href]'))
                 .map(a => a.getAttribute('href') || '')
                 .filter(h => /\\.(jpe?g|png|webp)(\\?.*)?$/i.test(h));
@@ -567,7 +561,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             continue
         w = int(item.get("w") or 0)
         h = int(item.get("h") or 0)
-        if (w and w < 100) and (h and h < 80):
+        if (0 < w < 80) and (0 < h < 60):
             continue
         vistas.add(u)
         candidatas.append(
@@ -592,13 +586,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
         reverse=True,
     )
 
-    screenshots = [
-        c["url"]
-        for c in ordenadas
-        if (c["w"] >= 160 and c["h"] >= 90) or c["inGallery"] or (c["w"] == 0 and c["h"] == 0)
-    ]
-    if not screenshots:
-        screenshots = [c["url"] for c in ordenadas]
+    screenshots = [c["url"] for c in ordenadas]
 
     foto = ""
     if modo_fonte == "anker":
@@ -610,7 +598,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             foto = ordenadas[0]["url"]
     else:
         for c in ordenadas:
-            if c["w"] >= 200 and c["h"] >= 100:
+            if c["w"] >= 160 and c["h"] >= 90:
                 foto = c["url"]
                 break
         if not foto and candidatas:
