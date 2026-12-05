@@ -361,10 +361,12 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
 
 def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     """
-    Extrai apenas hosts válidos das seções Filecrypt, Keeplinks e SingleLink:
-    - filecrypt_<servidor>
-    - keeplinks_<servidor>
-    - single_<servidor>
+    Organiza cada seção dentro da sua própria casa em links:
+    {
+      "filecrypt": { "1fichier": "...", "gofile": "...", ... },
+      "keeplinks": { "1fichier": "...", "gofile": "...", ... },
+      "single":    { "1fichier": "...", "viking": "...", "gofile": "..." }
+    }
     """
     blocos = page.evaluate(
         """() => {
@@ -378,7 +380,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     const txt = (el.innerText || '').trim();
                     if (/^filecrypt:?$/i.test(txt)) currentSection = 'filecrypt';
                     else if (/^keeplinks:?$/i.test(txt)) currentSection = 'keeplinks';
-                    else if (/^singlelink:?$/i.test(txt)) currentSection = 'singlelink';
+                    else if (/^singlelink:?$/i.test(txt)) currentSection = 'single';
                     else if (/^(installation guide|comments|leave a reply|related posts)$/i.test(txt)) {
                         currentSection = '';
                     }
@@ -387,7 +389,10 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     const label = (el.innerText || '').trim();
                     const href = (el.getAttribute('href') || '').trim();
                     if (label && currentSection) {
-                        out.push({ section: currentSection, label, href });
+                        const occurrence = out.filter(
+                            x => x.section === currentSection && x.label.toLowerCase() === label.toLowerCase()
+                        ).length;
+                        out.push({ section: currentSection, label, href, occurrence });
                     }
                 }
             }
@@ -395,42 +400,46 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         }"""
     ) or []
 
-    secoes = {"filecrypt": [], "keeplinks": [], "singlelink": []}
+    secoes = {"filecrypt": [], "keeplinks": [], "single": []}
     for item in blocos:
         sec = item.get("section")
         lbl = (item.get("label") or "").strip()
         href = (item.get("href") or "").strip()
-        chave_base = normalizar_chave_srv(lbl)
-        if sec in secoes and chave_base in MAPA_SERVIDORES:
-            secoes[sec].append((lbl, chave_base, href))
+        occ = int(item.get("occurrence") or 0)
+        chave_srv = normalizar_chave_srv(lbl)
+        if sec in secoes and chave_srv in MAPA_SERVIDORES:
+            secoes[sec].append((lbl, chave_srv, href, occ))
 
-    links_final = {}
+    links_organizados = {}
 
-    def _processar_secao(itens, prefixo):
-        for rotulo, chave_base, href_ini in itens:
-            chave_srv = f"{prefixo}{chave_base}"
-            loc = page.locator("a").filter(has_text=re.compile(rf"^\s*{re.escape(rotulo)}\s*$", re.I)).first
+    for sec_nome, itens in secoes.items():
+        if not itens:
+            continue
+        mapa_sec = {}
+        for rotulo, chave_srv, href_ini, occ in itens:
+            candidatos = page.locator("a").filter(
+                has_text=re.compile(rf"^\s*{re.escape(rotulo)}\s*$", re.I)
+            )
             url_capt = ""
-            if loc.count() > 0:
-                url_capt = clicar_e_capturar_url(loc, page, context, paginas_seguras, perfil)
+            if candidatos.count() > 0:
+                idx = occ if occ < candidatos.count() else candidatos.count() - 1
+                url_capt = clicar_e_capturar_url(candidatos.nth(idx), page, context, paginas_seguras, perfil)
             if not url_capt and url_e_host_valido(href_ini):
                 url_capt = href_ini
             if url_capt and url_e_host_valido(url_capt):
-                prev = links_final.get(chave_srv)
+                prev = mapa_sec.get(chave_srv)
                 if prev is None:
-                    links_final[chave_srv] = url_capt
+                    mapa_sec[chave_srv] = url_capt
                 elif isinstance(prev, str):
                     if prev != url_capt:
-                        links_final[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
+                        mapa_sec[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
                 elif isinstance(prev, dict):
                     if url_capt not in prev.values():
                         prev[f"parte_{len(prev) + 1}"] = url_capt
+        if mapa_sec:
+            links_organizados[sec_nome] = mapa_sec
 
-    _processar_secao(secoes["filecrypt"], prefixo="filecrypt_")
-    _processar_secao(secoes["keeplinks"], prefixo="keeplinks_")
-    _processar_secao(secoes["singlelink"], prefixo="single_")
-
-    return links_final
+    return links_organizados
 
 
 def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
@@ -483,7 +492,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             dbg(f"[{perfil}] Metadados -> nome='{nome}', versao='{versao}', tamanho='{tamanho}', extra='{extra}'")
 
             dados["links"] = extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil)
-            dbg(f"[{perfil}] Servidores extraídos: {len(dados['links'])}")
+            total_srvs = sum(len(v) for v in dados["links"].values() if isinstance(v, dict))
+            dbg(f"[{perfil}] Seções extraídas: {list(dados['links'].keys())} | Servidores: {total_srvs}")
 
         except Exception as e:
             print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
@@ -505,27 +515,42 @@ def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobil
     return ultimo
 
 
-def _sanitizar_links_finais(links_dict):
-    limpos = {}
-    for k, v in (links_dict or {}).items():
-        if isinstance(v, str) and url_e_host_valido(v):
-            limpos[k] = v.strip()
-        elif isinstance(v, dict):
-            partes_ok = {}
-            idx = 1
-            for _, sub_u in v.items():
-                u_s = str(sub_u or "").strip()
-                if url_e_host_valido(u_s):
-                    partes_ok[f"parte_{idx}"] = u_s
-                    idx += 1
-            if partes_ok:
-                limpos[k] = partes_ok if len(partes_ok) > 1 else partes_ok["parte_1"]
-    return limpos
+def _sanitizar_links_organizados(links_obj):
+    if not isinstance(links_obj, dict):
+        return {}
+    resultado = {}
+    for sec, mapa in links_obj.items():
+        if not isinstance(mapa, dict):
+            continue
+        mapa_limpo = {}
+        for srv, val in mapa.items():
+            chave_srv = normalizar_chave_srv(srv)
+            if not chave_srv:
+                continue
+            if isinstance(val, str) and url_e_host_valido(val):
+                mapa_limpo[chave_srv] = val.strip()
+            elif isinstance(val, dict):
+                partes_ok = {}
+                idx = 1
+                for _, sub_u in val.items():
+                    u_s = str(sub_u or "").strip()
+                    if url_e_host_valido(u_s):
+                        partes_ok[f"parte_{idx}"] = u_s
+                        idx += 1
+                if partes_ok:
+                    mapa_limpo[chave_srv] = partes_ok if len(partes_ok) > 1 else partes_ok["parte_1"]
+        if mapa_limpo:
+            resultado[sec] = mapa_limpo
+    return resultado
+
+
+def _contar_servidores(links_obj):
+    return sum(len(v) for v in (links_obj or {}).values() if isinstance(v, dict))
 
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    links_novos = _sanitizar_links_finais(dados.get("links") or {})
+    links_novos = _sanitizar_links_organizados(dados.get("links") or {})
     if not links_novos:
         print(f"⚠️ Nenhum link válido capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
@@ -540,13 +565,15 @@ def salvar_firebase(dados, modo="novo"):
             print(f"⏩ '{id_jogo}' não cadastrado ainda (modo atualizar ignora novos).", flush=True)
             return True
 
-        links_antigos = _sanitizar_links_finais(atual.get("links") or {})
-        links_finais = dict(links_antigos)
+        links_antigos = _sanitizar_links_organizados(atual.get("links") or {})
+        links_finais = {k: dict(v) for k, v in links_antigos.items() if isinstance(v, dict)}
         mudou_link = False
-        for k, v_novo in links_novos.items():
-            if v_novo and v_novo != links_finais.get(k):
-                links_finais[k] = v_novo
-                mudou_link = True
+        for sec, mapa_novo in links_novos.items():
+            mapa_atual = links_finais.setdefault(sec, {})
+            for srv, v_novo in mapa_novo.items():
+                if v_novo and v_novo != mapa_atual.get(srv):
+                    mapa_atual[srv] = v_novo
+                    mudou_link = True
 
         versao_nova = dados.get("versao") or atual.get("versao") or ""
         mudou_versao = bool(versao_nova and versao_nova != (atual.get("versao") or ""))
@@ -577,7 +604,7 @@ def salvar_firebase(dados, modo="novo"):
         print(
             f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | "
             f"Tamanho: {payload.get('tamanho') or '-'} | Extra: {payload.get('extra') or '-'} | "
-            f"Servidores: {len(links_finais)}",
+            f"Servidores: {_contar_servidores(links_finais)}",
             flush=True,
         )
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
@@ -602,7 +629,7 @@ def salvar_firebase(dados, modo="novo"):
     print(
         f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
         f"Tamanho: {payload['tamanho'] or '-'} | Extra: {payload['extra'] or '-'} | "
-        f"Servidores: {len(payload['links'])}",
+        f"Servidores: {_contar_servidores(payload['links'])}",
         flush=True,
     )
     print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
