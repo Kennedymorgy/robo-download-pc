@@ -11,9 +11,12 @@ on:
         required: false
         default: ""
       modo:
-        description: "Modo (novo ou atualizar)"
-        required: false
-        default: "atualizar"
+        description: "Modo de execução"
+        type: choice
+        options:
+          - novo
+          - atualizar
+        default: atualizar
 
 jobs:
   extrair-gamepcfull:
@@ -45,7 +48,7 @@ jobs:
           [ -z "$MODO_ARG" ] && MODO_ARG="atualizar"
 
           if [ -n "$URL_ARG" ]; then
-            xvfb-run -a python gamepcfull/extrair_gamepcfull.py "$URL_ARG" --modo=novo --headed
+            xvfb-run -a python gamepcfull/extrair_gamepcfull.py "$URL_ARG" --modo="$MODO_ARG" --headed
           else
             xvfb-run -a python gamepcfull/extrair_gamepcfull.py --modo="$MODO_ARG" --headed
           fi
