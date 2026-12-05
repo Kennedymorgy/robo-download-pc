@@ -1,0 +1,687 @@
+import os
+import re
+import sys
+import json
+import time
+import random
+from urllib.parse import urlparse
+import firebase_admin
+from firebase_admin import credentials, db
+from playwright.sync_api import sync_playwright
+
+try:
+    from playwright_stealth import stealth_sync
+except ImportError:
+    stealth_sync = None
+
+FIREBASE_DB_URL = (
+    os.environ.get("FIREBASE_DB_URL")
+    or "https://k404repacks-pc-default-rtdb.firebaseio.com"
+).rstrip("/")
+FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
+FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
+HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
+DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
+
+PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
+ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
+
+DOMINIOS_IGNORADOS = (
+    "gamepcfull.com",
+    "store.steampowered.com",
+    "steamdb.info",
+    "facebook.com",
+    "twitter.com",
+    "x.com",
+    "whatsapp.com",
+    "pinterest.com",
+    "linkedin.com",
+    "instagram.com",
+    "youtube.com",
+    "discord.gg",
+    "discord.com",
+    "w3.org",
+    "doubleclick.net",
+    "googlesyndication",
+    "google-analytics",
+    "googletagmanager",
+    "cdn-cgi",
+    "challenges.cloudflare.com",
+    "chrome-error://",
+    "about:blank",
+    "javascript:",
+    "mailto:",
+    "tel:",
+)
+
+MAPA_SERVIDORES = {
+    "1fichier": ("1fichier.com",),
+    "rapidgator": ("rapidgator.net", "rg.to"),
+    "terabox": ("terabox.com", "1024terabox.com", "teraboxapp.com"),
+    "megaup": ("megaup.net",),
+    "viking": ("vikingfile.com",),
+    "vikingfile": ("vikingfile.com",),
+    "gofile": ("gofile.io",),
+    "pixeldrain": ("pixeldrain.com",),
+    "rootz": ("rootz.so",),
+    "sendcm": ("send.cm", "sendcm.com"),
+    "ddownload": ("ddownload.com", "ddl.to"),
+    "datanodes": ("datanodes.to",),
+    "datanode": ("datanodes.to",),
+    "buzzheavier": ("buzzheavier.com",),
+    "akirabox": ("akirabox.com",),
+    "filesyard": ("filesyard.com",),
+    "fileditch": ("fileditch.com",),
+}
+
+
+def dbg(msg):
+    if DEBUG_MODE:
+        print(f"   [DEBUG] {msg}", flush=True)
+
+
+def parsear_proxy_unico(valor_bruto):
+    bruto = (valor_bruto or "").strip()
+    if not bruto:
+        return None
+    if "://" in bruto:
+        parsed = urlparse(bruto)
+        if not parsed.hostname or not parsed.port:
+            return None
+        cfg = {"server": f"{parsed.scheme or 'http'}://{parsed.hostname}:{parsed.port}"}
+        if parsed.username:
+            cfg["username"] = parsed.username
+        if parsed.password:
+            cfg["password"] = parsed.password
+        return cfg
+    partes = bruto.split(":")
+    if len(partes) == 4:
+        host, port, user, password = partes
+        return {
+            "server": f"http://{host.strip()}:{port.strip()}",
+            "username": user.strip(),
+            "password": password.strip(),
+        }
+    if len(partes) == 2:
+        host, port = partes
+        return {"server": f"http://{host.strip()}:{port.strip()}"}
+    return None
+
+
+def listar_proxies():
+    raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
+    configs = []
+    if raw_env:
+        for linha in re.split(r"[\r\n,]+", raw_env):
+            cfg = parsear_proxy_unico(linha.strip())
+            if cfg and cfg not in configs:
+                configs.append(cfg)
+    return configs
+
+
+PROXIES_DISPONIVEIS = listar_proxies()
+
+
+def obter_ref_firebase(caminho=""):
+    if not FIREBASE_CREDENTIALS_JSON:
+        raise RuntimeError("FIREBASE_CREDENTIALS_JSON não configurado.")
+    if not firebase_admin._apps:
+        info = json.loads(FIREBASE_CREDENTIALS_JSON)
+        cred = credentials.Certificate(info)
+        firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_DB_URL})
+    destino = f"jogos/{caminho.strip('/')}" if caminho else "jogos"
+    return db.reference(destino)
+
+
+def gerar_id_jogo(url_origem):
+    path = urlparse(url_origem).path.strip("/")
+    partes = [p for p in path.split("/") if p]
+    slug = partes[-1] if partes else "jogo-gamepcfull"
+    slug = re.sub(r"\.(html|php)$", "", slug, flags=re.IGNORECASE).lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug).strip("-")
+    return slug or "jogo-gamepcfull"
+
+
+def normalizar_chave_srv(rotulo):
+    limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (rotulo or "").strip().lower()).strip("_")
+    if limpo == "vikingfile":
+        return "viking"
+    if limpo == "datanode":
+        return "datanodes"
+    return limpo or "servidor"
+
+
+def url_invalida_ou_anuncio(url):
+    if not url or not url.startswith(("http://", "https://", "magnet:")):
+        return True
+    u = url.lower().strip()
+    if any(bad in u for bad in DOMINIOS_IGNORADOS):
+        return True
+    if u.endswith((".css", ".js", ".woff", ".woff2", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")):
+        return True
+    return False
+
+
+def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo):
+    base_tit = (titulo_h1 or titulo_aba or "").strip()
+    base_tit = re.sub(r"\s*[\|\-–—]\s*GamePCFull.*$", "", base_tit, flags=re.IGNORECASE).strip()
+
+    extra = ""
+    grupos = re.findall(r"\[([^\]]{1,80})\]|\(([^\)]{1,80})\)", base_tit)
+    for g_col, g_par in grupos:
+        val = (g_col or g_par or "").strip()
+        if not val:
+            continue
+        if re.fullmatch(r"[Vv]?\d+(?:\.\d+){1,4}", val):
+            continue
+        if not extra:
+            extra = f"[{val}]" if g_col else val
+
+    versao = ""
+    m_ver_tit = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}\b", base_tit)
+    if m_ver_tit:
+        v = m_ver_tit.group(0).strip()
+        versao = v if v.lower().startswith("v") else f"v{v}"
+    if not versao:
+        m_ver_txt = re.search(r"\bversion\s+([Vv]?\d+\.\d+(?:\.\d+){0,3})\b", corpo or "", flags=re.I)
+        if m_ver_txt:
+            v = m_ver_txt.group(1).strip()
+            versao = v if v.lower().startswith("v") else f"v{v}"
+
+    nome = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", base_tit)
+    nome = re.sub(r"\s+", " ", nome).strip(" -|–—")
+    if not nome:
+        nome = id_jogo.replace("-", " ").title()
+
+    tamanho = ""
+    m_size_iso = re.search(
+        r"FILE\s*SIZE\s*:\s*[^\n]*?([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))\s*\(\s*File\s*ISO\s*\)",
+        corpo or "",
+        flags=re.I,
+    )
+    m_size_comp = re.search(
+        r"FILE\s*SIZE\s*:\s*([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))",
+        corpo or "",
+        flags=re.I,
+    )
+    if m_size_comp:
+        tamanho = re.sub(r"\s+", " ", m_size_comp.group(1)).replace(",", ".").strip()
+    elif m_size_iso:
+        tamanho = re.sub(r"\s+", " ", m_size_iso.group(1)).replace(",", ".").strip()
+
+    return nome, versao, extra, tamanho
+
+
+def fechar_abas_extras(context, paginas_seguras, perfil="desktop"):
+    for p in list(context.pages):
+        if p not in paginas_seguras:
+            low = (p.url or "").strip().lower()
+            if not low or ("gamepcfull.com" not in low and low != "about:blank"):
+                try:
+                    p.close()
+                    dbg(f"[{perfil}] Fechou aba externa: {low[:90]}")
+                except Exception:
+                    pass
+
+
+def criar_contexto(browser, perfil="desktop", url_ref="https://gamepcfull.com/"):
+    headers = {
+        "Accept-Language": "en-US,en;q=0.9,pt-PT;q=0.8,pt;q=0.7",
+        "Referer": url_ref,
+    }
+    if perfil == "mobile":
+        return browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Linux; Android 14; SM-A256E) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/130.0.0.0 Mobile Safari/537.36"
+            ),
+            viewport={"width": 390, "height": 844},
+            device_scale_factor=2.625,
+            is_mobile=True,
+            has_touch=True,
+            locale="en-US",
+            timezone_id="Africa/Maputo",
+            extra_http_headers=headers,
+        )
+    return browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (X11; Linux x86_64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/130.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1366, "height": 768},
+        locale="en-US",
+        timezone_id="Africa/Maputo",
+        extra_http_headers=headers,
+    )
+
+
+def aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil, max_seg=35):
+    prazo = time.time() + max_seg
+    while time.time() < prazo:
+        fechar_abas_extras(context, paginas_seguras, perfil)
+        try:
+            tit = (page.title() or "").lower()
+            corpo = (page.inner_text("body") or "").lower()
+            if not ("just a moment" in tit or "um momento" in tit or "verifying" in corpo):
+                return True
+        except Exception:
+            pass
+        page.wait_for_timeout(1000)
+    return False
+
+
+def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="desktop"):
+    href_direto = (locator_el.get_attribute("href") or "").strip()
+    if href_direto and not url_invalida_ou_anuncio(href_direto) and "gamepcfull.com" not in href_direto.lower():
+        return href_direto
+
+    capturadas = []
+
+    def _on_req(req):
+        u = (req.url or "").strip()
+        if u.startswith("http") and not url_invalida_ou_anuncio(u) and u not in capturadas:
+            capturadas.append(u)
+
+    def _on_resp(resp):
+        u = (resp.url or "").strip()
+        loc = (resp.headers.get("location") or "").strip()
+        for cand in (u, loc):
+            if cand and cand.startswith("http") and not url_invalida_ou_anuncio(cand) and cand not in capturadas:
+                capturadas.append(cand)
+
+    page.on("request", _on_req)
+    page.on("response", _on_resp)
+
+    try:
+        for _ in range(3):
+            try:
+                locator_el.scroll_into_view_if_needed(timeout=4000)
+                box = locator_el.bounding_box()
+                if box:
+                    cx = box["x"] + box["width"] / 2.0 + random.uniform(-1.5, 1.5)
+                    cy = box["y"] + box["height"] / 2.0 + random.uniform(-1.5, 1.5)
+                    page.mouse.click(cx, cy)
+                else:
+                    locator_el.evaluate("el => el.click()")
+            except Exception:
+                try:
+                    locator_el.evaluate("el => el.click()")
+                except Exception:
+                    pass
+
+            page.wait_for_timeout(1200)
+
+            for p_ext in list(context.pages):
+                if p_ext not in paginas_seguras:
+                    u_ex = (p_ext.url or "").strip()
+                    low_ex = u_ex.lower()
+                    if u_ex.startswith("http") and "gamepcfull.com" not in low_ex and not url_invalida_ou_anuncio(u_ex):
+                        try:
+                            p_ext.close()
+                        except Exception:
+                            pass
+                        return u_ex
+                    try:
+                        p_ext.close()
+                    except Exception:
+                        pass
+
+            for uc in capturadas:
+                if "gamepcfull.com" not in uc.lower():
+                    return uc
+    finally:
+        try:
+            page.remove_listener("request", _on_req)
+            page.remove_listener("response", _on_resp)
+        except Exception:
+            pass
+
+    return href_direto if href_direto.startswith("http") else ""
+
+
+def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
+    """
+    Extrai todas as seções separadas no Firebase:
+    - filecrypt_<servidor>
+    - keeplinks_<servidor>
+    - single_<servidor>
+    """
+    blocos = page.evaluate(
+        """() => {
+            const out = [];
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+            let currentSection = '';
+            while (walker.nextNode()) {
+                const el = walker.currentNode;
+                const tag = el.tagName.toLowerCase();
+                if (['h1','h2','h3','h4','strong','b','p','div','li'].includes(tag)) {
+                    const txt = (el.innerText || '').trim();
+                    if (/^filecrypt:?$/i.test(txt)) currentSection = 'filecrypt';
+                    else if (/^keeplinks:?$/i.test(txt)) currentSection = 'keeplinks';
+                    else if (/^singlelink:?$/i.test(txt)) currentSection = 'singlelink';
+                }
+                if (el.tagName.toLowerCase() === 'a') {
+                    const label = (el.innerText || '').trim();
+                    const href = (el.getAttribute('href') || '').trim();
+                    if (label && currentSection) {
+                        out.push({ section: currentSection, label, href });
+                    }
+                }
+            }
+            return out;
+        }"""
+    ) or []
+
+    secoes = {"filecrypt": [], "keeplinks": [], "singlelink": []}
+    for item in blocos:
+        sec = item.get("section")
+        lbl = (item.get("label") or "").strip()
+        href = (item.get("href") or "").strip()
+        if sec in secoes and lbl:
+            secoes[sec].append((lbl, href))
+
+    links_final = {}
+
+    def _processar_secao(itens, prefixo):
+        for rotulo, href_ini in itens:
+            chave_base = normalizar_chave_srv(rotulo)
+            chave_srv = f"{prefixo}{chave_base}"
+            loc = page.locator("a").filter(has_text=re.compile(rf"^\s*{re.escape(rotulo)}\s*$", re.I)).first
+            url_capt = ""
+            if loc.count() > 0:
+                url_capt = clicar_e_capturar_url(loc, page, context, paginas_seguras, perfil)
+            if not url_capt and href_ini.startswith("http") and not url_invalida_ou_anuncio(href_ini):
+                url_capt = href_ini
+            if url_capt and not url_invalida_ou_anuncio(url_capt):
+                prev = links_final.get(chave_srv)
+                if prev is None:
+                    links_final[chave_srv] = url_capt
+                elif isinstance(prev, str):
+                    if prev != url_capt:
+                        links_final[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
+                elif isinstance(prev, dict):
+                    if url_capt not in prev.values():
+                        prev[f"parte_{len(prev) + 1}"] = url_capt
+
+    _processar_secao(secoes["filecrypt"], prefixo="filecrypt_")
+    _processar_secao(secoes["keeplinks"], prefixo="keeplinks_")
+    _processar_secao(secoes["singlelink"], prefixo="single_")
+
+    if not links_final:
+        anchors = page.locator("a")
+        for i in range(min(anchors.count(), 50)):
+            a = anchors.nth(i)
+            try:
+                if not a.is_visible():
+                    continue
+                rot = (a.inner_text(timeout=500) or "").strip()
+                if normalizar_chave_srv(rot) in MAPA_SERVIDORES:
+                    u = clicar_e_capturar_url(a, page, context, paginas_seguras, perfil)
+                    if u:
+                        ch = normalizar_chave_srv(rot)
+                        if ch not in links_final:
+                            links_final[ch] = u
+            except Exception:
+                continue
+
+    return links_final
+
+
+def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
+    id_jogo = gerar_id_jogo(url_alvo)
+    dados = {
+        "id": id_jogo,
+        "url_origem": url_alvo,
+        "nome": id_jogo.replace("-", " ").title(),
+        "versao": "",
+        "extra": "",
+        "tamanho": "",
+        "links": {},
+    }
+
+    with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1366,768",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+            dbg(f"[{perfil}] Proxy ativo: {proxy_cfg.get('server')} (auth={bool(proxy_cfg.get('username'))})")
+
+        dbg(f"[{perfil}] Iniciando navegador (headless={headless})...")
+        browser = p.chromium.launch(**launch_kwargs)
+        context = criar_contexto(browser, perfil=perfil, url_ref=url_alvo)
+        page = context.new_page()
+        if stealth_sync:
+            stealth_sync(page)
+
+        paginas_seguras = {page}
+
+        try:
+            dbg(f"[{perfil}] Abrindo página: {url_alvo}")
+            page.goto(url_alvo, wait_until="domcontentloaded", timeout=60000)
+            aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil)
+            fechar_abas_extras(context, paginas_seguras, perfil)
+
+            h1_txt = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+            aba_txt = page.title() or ""
+            corpo = page.inner_text("body") or ""
+
+            nome, versao, extra, tamanho = extrair_metadados(h1_txt, aba_txt, corpo, id_jogo)
+            dados.update({"nome": nome, "versao": versao, "extra": extra, "tamanho": tamanho})
+            dbg(f"[{perfil}] Metadados -> nome='{nome}', versao='{versao}', tamanho='{tamanho}', extra='{extra}'")
+
+            dados["links"] = extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil)
+            dbg(f"[{perfil}] Servidores extraídos: {len(dados['links'])}")
+
+        except Exception as e:
+            print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
+        finally:
+            browser.close()
+
+    return dados
+
+
+def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobile")):
+    ultimo = None
+    proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
+    for proxy_cfg in proxies:
+        for perfil in perfis:
+            res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
+            ultimo = res
+            if res.get("links"):
+                return res
+    return ultimo
+
+
+def salvar_firebase(dados, modo="novo"):
+    id_jogo = dados["id"]
+    links_novos = dados.get("links") or {}
+    if not links_novos:
+        print(f"⚠️ Nenhum link capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+        return False
+
+    ref = obter_ref_firebase(id_jogo)
+    atual = ref.get() or {}
+    if not isinstance(atual, dict):
+        atual = {}
+
+    if modo == "atualizar":
+        if not atual:
+            print(f"⏩ '{id_jogo}' não cadastrado ainda (modo atualizar ignora novos).", flush=True)
+            return True
+
+        links_antigos = atual.get("links") or {}
+        links_finais = dict(links_antigos) if isinstance(links_antigos, dict) else {}
+        mudou_link = False
+        for k, v_novo in links_novos.items():
+            if v_novo and v_novo != links_finais.get(k):
+                links_finais[k] = v_novo
+                mudou_link = True
+
+        versao_nova = dados.get("versao") or atual.get("versao") or ""
+        mudou_versao = bool(versao_nova and versao_nova != (atual.get("versao") or ""))
+
+        tamanho_novo = dados.get("tamanho") or atual.get("tamanho") or ""
+        mudou_tamanho = bool(tamanho_novo and tamanho_novo != (atual.get("tamanho") or ""))
+
+        extra_novo = dados.get("extra") or atual.get("extra") or ""
+        mudou_extra = bool(extra_novo and extra_novo != (atual.get("extra") or ""))
+
+        if not mudou_link and not mudou_versao and not mudou_tamanho and not mudou_extra and not FORCE_UPDATE:
+            print(f"⏩ '{id_jogo}' sem alteração de links, versão ou peso.", flush=True)
+            return True
+
+        payload = dict(atual)
+        payload.pop("foto", None)
+        payload["links"] = links_finais
+        if versao_nova:
+            payload["versao"] = versao_nova
+        if tamanho_novo:
+            payload["tamanho"] = tamanho_novo
+        if extra_novo:
+            payload["extra"] = extra_novo
+        payload["url_origem"] = dados.get("url_origem") or atual.get("url_origem") or ""
+        payload["fonte"] = "gamepcfull"
+
+        ref.set(payload)
+        print(
+            f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | "
+            f"Tamanho: {payload.get('tamanho') or '-'} | Extra: {payload.get('extra') or '-'} | "
+            f"Servidores: {len(links_finais)}",
+            flush=True,
+        )
+        print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+        return True
+
+    payload = {
+        "id": id_jogo,
+        "nome": dados.get("nome") or atual.get("nome") or id_jogo,
+        "versao": dados.get("versao") or atual.get("versao") or "",
+        "extra": dados.get("extra") or atual.get("extra") or "",
+        "tamanho": dados.get("tamanho") or atual.get("tamanho") or "",
+        "links": links_novos,
+        "url_origem": dados["url_origem"],
+        "fonte": "gamepcfull",
+    }
+
+    if not FORCE_UPDATE and atual == payload:
+        print(f"⏩ '{id_jogo}' já está igual no Firebase.", flush=True)
+        return True
+
+    ref.set(payload)
+    print(
+        f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
+        f"Tamanho: {payload['tamanho'] or '-'} | Extra: {payload['extra'] or '-'} | "
+        f"Servidores: {len(payload['links'])}",
+        flush=True,
+    )
+    print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+    return True
+
+
+def registrar_na_lista(url_alvo):
+    pasta = os.path.dirname(ARQUIVO_JOGOS)
+    if pasta:
+        os.makedirs(pasta, exist_ok=True)
+    existentes = set()
+    if os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            existentes = {line.strip() for line in f if line.strip()}
+    if url_alvo not in existentes:
+        with open(ARQUIVO_JOGOS, "a", encoding="utf-8") as f:
+            f.write(url_alvo + "\n")
+
+
+def carregar_urls_para_atualizar():
+    urls = []
+    vistas = set()
+    if os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            for l in f:
+                u = l.strip()
+                if u and not u.startswith("#") and u not in vistas:
+                    urls.append(u)
+                    vistas.add(u)
+    try:
+        todos = obter_ref_firebase().get() or {}
+        if isinstance(todos, dict):
+            for _, item in todos.items():
+                if isinstance(item, dict) and item.get("fonte") == "gamepcfull":
+                    u = (item.get("url_origem") or "").strip()
+                    if u and u not in vistas:
+                        urls.append(u)
+                        vistas.add(u)
+    except Exception as e:
+        dbg(f"Aviso ao ler URLs do Firebase: {e}")
+    return urls
+
+
+if __name__ == "__main__":
+    raw = sys.argv[1:]
+    flags = {a for a in raw if a.startswith("--")}
+    pos = [a for a in raw if not a.startswith("--")]
+
+    modo_exec = "novo"
+    perfis_exec = ("desktop", "mobile")
+
+    for a in raw:
+        if a.startswith("--modo="):
+            modo_exec = a.split("=", 1)[1].strip().lower()
+        elif a.startswith("--perfil="):
+            p_val = a.split("=", 1)[1].strip().lower()
+            perfis_exec = ("desktop",) if p_val == "desktop" else ("mobile",) if p_val == "mobile" else ("desktop", "mobile")
+
+    if "--atualizar" in flags:
+        modo_exec = "atualizar"
+    elif "--novo" in flags:
+        modo_exec = "novo"
+
+    if "--mobile" in flags:
+        perfis_exec = ("mobile",)
+    elif "--desktop" in flags:
+        perfis_exec = ("desktop",)
+    elif "--ambos" in flags:
+        perfis_exec = ("desktop", "mobile")
+
+    if "--force" in flags:
+        FORCE_UPDATE = True
+
+    headless_exec = HEADLESS_MODE
+    if "--headed" in flags or "--local" in flags:
+        headless_exec = False
+    elif "--headless" in flags:
+        headless_exec = True
+
+    if pos and pos[0].startswith("http"):
+        u = pos[0].strip()
+        res = extrair_dados_gamepcfull(u, headless=headless_exec, perfis=perfis_exec)
+        if salvar_firebase(res, modo=modo_exec):
+            registrar_na_lista(u)
+    elif modo_exec == "atualizar":
+        urls = carregar_urls_para_atualizar()
+        if not urls:
+            print("⚠️ Nenhuma URL encontrada para atualizar.", flush=True)
+        for u in urls:
+            res = extrair_dados_gamepcfull(u, headless=headless_exec, perfis=perfis_exec)
+            salvar_firebase(res, modo="atualizar")
+    elif os.path.exists(ARQUIVO_JOGOS):
+        with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
+            urls = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+        if not urls:
+            print(f"⚠️ Nenhum link em '{ARQUIVO_JOGOS}'.", flush=True)
+        for u in urls:
+            res = extrair_dados_gamepcfull(u, headless=headless_exec, perfis=perfis_exec)
+            salvar_firebase(res, modo="novo")
+    else:
+        print(
+            "Uso: python gamepcfull/extrair_gamepcfull.py <url_do_jogo> [--novo|--atualizar] [--desktop|--mobile|--ambos] [--headed] [--force]",
+            flush=True,
+        )
