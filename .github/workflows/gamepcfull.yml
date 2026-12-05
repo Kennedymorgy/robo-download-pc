@@ -7,21 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       url_jogo:
-        description: "URL do jogo no GamePCFull (vazio = atualizar todos)"
+        description: "URL manual do jogo no GamePCFull (vazio = atualizar todos)"
         required: false
         default: ""
       modo:
-        description: "Modo de execução (novo ou atualizar)"
+        description: "Modo (novo ou atualizar)"
         required: false
         default: "atualizar"
-      perfil:
-        description: "Perfil do navegador (desktop, mobile ou ambos)"
-        required: false
-        default: "desktop"
-      forcar:
-        description: "Forçar gravação no Firebase (true/false)"
-        required: false
-        default: "false"
 
 jobs:
   extrair-gamepcfull:
@@ -50,19 +42,10 @@ jobs:
         run: |
           URL_ARG="${{ github.event.inputs.url_jogo }}"
           MODO_ARG="${{ github.event.inputs.modo }}"
-          PERFIL_ARG="${{ github.event.inputs.perfil }}"
-          FORCAR_ARG="${{ github.event.inputs.forcar }}"
-
           [ -z "$MODO_ARG" ] && MODO_ARG="atualizar"
-          [ -z "$PERFIL_ARG" ] && PERFIL_ARG="desktop"
-
-          EXTRA_FLAGS=""
-          if [ "$FORCAR_ARG" = "true" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS --force"
-          fi
 
           if [ -n "$URL_ARG" ]; then
-            python gamepcfull/extrair_gamepcfull.py "$URL_ARG" --modo=novo --perfil="$PERFIL_ARG" --headed $EXTRA_FLAGS
+            xvfb-run -a python gamepcfull/extrair_gamepcfull.py "$URL_ARG" --modo=novo --headed
           else
-            python gamepcfull/extrair_gamepcfull.py --modo="$MODO_ARG" --perfil="$PERFIL_ARG" --headed $EXTRA_FLAGS
+            xvfb-run -a python gamepcfull/extrair_gamepcfull.py --modo="$MODO_ARG" --headed
           fi
