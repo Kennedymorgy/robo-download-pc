@@ -1,0 +1,56 @@
+name: Fotos & Screenshots (Anker + GamePCFull)
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+    inputs:
+      id_jogo:
+        description: "ID do jogo no Firebase (vazio = atualizar todos)"
+        required: false
+        default: ""
+      forcar:
+        description: "Forçar atualização por cima"
+        type: choice
+        options:
+          - "false"
+          - "true"
+        default: "false"
+
+jobs:
+  extrair-fotos-screenshots:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: |
+          pip install --upgrade pip
+          pip install firebase-admin playwright playwright-stealth
+          python -m playwright install chromium --with-deps
+
+      - name: Extrair Capa (Anker) e Screenshots (GamePCFull + Anker)
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          DEBUG: "1"
+        run: |
+          ID_ARG="${{ github.event.inputs.id_jogo }}"
+          FORCAR_ARG="${{ github.event.inputs.forcar }}"
+          EXTRA_FLAGS=""
+          if [ "$FORCAR_ARG" = "true" ]; then
+            EXTRA_FLAGS="--force"
+          fi
+
+          if [ -n "$ID_ARG" ]; then
+            xvfb-run -a python fotos_ankergames/extrair_fotos_ankergames.py "$ID_ARG" --headed $EXTRA_FLAGS
+          else
+            xvfb-run -a python fotos_ankergames/extrair_fotos_ankergames.py --headed $EXTRA_FLAGS
+          fi
