@@ -26,10 +26,11 @@ PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_URLS_EXTRAS = os.path.join(PASTA_BASE, "urls_extras.txt")
 
 ANKER_BASE_URL = "https://ankergames.net"
+GAMEDRIVE_BASE_URL = "https://gamedrive.org"
 GAMEPCFULL_BASE_URL = "https://gamepcfull.com"
 
 MAX_SCRN_GAMEPCFULL = 4
-MAX_SCRN_ANKER = 2
+MAX_SCRN_EXTRA = 2
 
 PALAVRAS_IGNORADAS_MATCH = {
     "free", "download", "full", "game", "pc", "edition", "limited", "deluxe", "ultimate",
@@ -123,15 +124,22 @@ def carregar_urls_extras():
                 id_k = chave.strip().lower()
                 partes = [p.strip() for p in resto.split("|")]
                 u_anker = ""
+                u_gdrive = ""
                 u_gpc = ""
                 for p in partes:
                     low = p.lower()
                     if "ankergames.net" in low and not u_anker:
                         u_anker = p
+                    elif "gamedrive.org" in low and not u_gdrive:
+                        u_gdrive = p
                     elif "gamepcfull.com" in low and not u_gpc:
                         u_gpc = p
-                if id_k and (u_anker or u_gpc):
-                    mapa[id_k] = {"anker": u_anker, "gamepcfull": u_gpc}
+                if id_k and (u_anker or u_gdrive or u_gpc):
+                    mapa[id_k] = {
+                        "anker": u_anker,
+                        "gamedrive": u_gdrive,
+                        "gamepcfull": u_gpc,
+                    }
     except Exception as e:
         dbg(f"Aviso ao ler urls_extras.txt: {e}")
     return mapa
@@ -232,7 +240,7 @@ def rolar_pagina_inteira(page):
             page.evaluate(f"() => window.scrollTo(0, {y})")
             page.wait_for_timeout(250)
         page.evaluate("() => window.scrollTo(0, 0)")
-        page.wait_for_timeout(600)
+        page.wait_for_timeout(800)
     except Exception:
         pass
 
@@ -263,238 +271,86 @@ def gerar_variacoes_slug(id_jogo, nome_jogo=""):
     return candidatos
 
 
-def buscar_no_ankergames(page, id_jogo, nome_jogo):
+def buscar_por_url_ou_ui(page, base_url, id_jogo, nome_jogo, rotas_busca, seletor_links, ignora_genre=False):
     termo = limpar_nome_busca(id_jogo, nome_jogo)
     if not termo:
         return ""
 
+    for rota_tpl in rotas_busca:
+        try:
+            url_r = rota_tpl.format(q=quote_plus(termo))
+            dbg(f"Buscando via URL: {url_r}")
+            page.goto(url_r, wait_until="domcontentloaded", timeout=60000)
+            aguardar_bloqueio_se_houver(page)
+            page.wait_for_timeout(1200)
+
+            links = page.locator(seletor_links)
+            for i in range(min(links.count(), 12)):
+                el = links.nth(i)
+                href = el.get_attribute("href") or ""
+                txt = el.inner_text() or ""
+                if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
+                    return urljoin(base_url, href)
+        except Exception:
+            pass
+
     try:
-        dbg(f"[Anker:{id_jogo}] Abrindo home para pesquisar '{termo}'...")
-        page.goto(ANKER_BASE_URL, wait_until="domcontentloaded", timeout=60000)
+        dbg(f"Abrindo home {base_url} para pesquisar '{termo}'...")
+        page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
         aguardar_bloqueio_se_houver(page)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
 
-        # Tenta clicar na lupa/botão de busca no topo da página
-        clicou_busca = False
-        for sel in (
-            "header button:has(svg)",
-            "nav button:has(svg)",
-            "button[aria-label*='search' i]",
-            "button[aria-label*='buscar' i]",
-            "[class*='search'] button",
-        ):
-            botoes = page.locator(sel)
-            for idx in range(min(botoes.count(), 5)):
-                b = botoes.nth(idx)
-                try:
-                    if b.is_visible():
-                        b.click(timeout=2000)
-                        page.wait_for_timeout(500)
-                        clicou_busca = True
-                        break
-                except Exception:
-                    continue
-            if clicou_busca:
-                break
+        botoes_topo = page.locator("header button, nav button")
+        for idx_b in range(min(botoes_topo.count(), 6)):
+            try:
+                b = botoes_topo.nth(idx_b)
+                if b.is_visible():
+                    b.click(timeout=1500)
+                    page.wait_for_timeout(400)
+                    break
+            except Exception:
+                continue
 
-        # Procura qualquer input de busca visível que não seja o de gêneros
         inputs = page.locator("input:visible")
         for idx in range(inputs.count()):
             inp = inputs.nth(idx)
             ph = (inp.get_attribute("placeholder") or "").lower()
             al = (inp.get_attribute("aria-label") or "").lower()
-            if "genre" in ph or "genre" in al:
+            if ignora_genre and ("genre" in ph or "genre" in al):
                 continue
             try:
                 inp.click(timeout=2000)
                 inp.fill(termo)
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1200)
 
-                links = page.locator("a[href*='/game/']:visible")
+                links = page.locator(f"{seletor_links}:visible")
                 for i in range(min(links.count(), 12)):
                     el = links.nth(i)
                     href = el.get_attribute("href") or ""
                     txt = el.inner_text() or ""
                     if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
-                        return urljoin(ANKER_BASE_URL, href)
+                        return urljoin(base_url, href)
 
                 inp.press("Enter")
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1800)
 
-                links2 = page.locator("a[href*='/game/']")
+                links2 = page.locator(seletor_links)
                 for i in range(min(links2.count(), 12)):
                     el = links2.nth(i)
                     href = el.get_attribute("href") or ""
                     txt = el.inner_text() or ""
                     if href and pagina_corresponde_ao_jogo(txt, txt, href, id_jogo, nome_jogo):
-                        return urljoin(ANKER_BASE_URL, href)
+                        return urljoin(base_url, href)
                 break
             except Exception:
                 continue
     except Exception as e:
-        dbg(f"[Anker:{id_jogo}] Aviso na busca: {e}")
+        dbg(f"Aviso na busca em {base_url}: {e}")
 
     return ""
 
 
-def buscar_no_gamepcfull(page, id_jogo, nome_jogo):
-    termo = limpar_nome_busca(id_jogo, nome_jogo)
-    if not termo:
-        return ""
-
-    try:
-        url_s = f"{GAMEPCFULL_BASE_URL}/?s={quote_plus(termo)}"
-        dbg(f"[GamePCFull:{id_jogo}] Buscando via URL: {url_s}")
-        page.goto(url_s, wait_until="domcontentloaded", timeout=60000)
-        aguardar_bloqueio_se_houver(page)
-
-        links = page.locator("article a[href*='gamepcfull.com/'], h2 a[href*='gamepcfull.com/'], .entry-title a")
-        for i in range(min(links.count(), 12)):
-            el = links.nth(i)
-            href = el.get_attribute("href") or ""
-            txt = el.inner_text() or ""
-            if href and "gamepcfull.com" in href.lower() and pagina_corresponde_ao_jogo(
-                txt, txt, href, id_jogo, nome_jogo
-            ):
-                return href
-    except Exception:
-        pass
-
-    return ""
-
-
-def extrair_ankergames_imagens(id_jogo, nome_jogo="", url_extra="", headless=False, proxy_cfg=None):
-    urls_tentativa = []
-    if url_extra:
-        urls_tentativa.append(url_extra.strip())
-    for slg in gerar_variacoes_slug(id_jogo, nome_jogo):
-        u = f"{ANKER_BASE_URL}/game/{slg}/"
-        if u not in urls_tentativa:
-            urls_tentativa.append(u)
-
-    with sync_playwright() as p:
-        launch_kwargs = {
-            "headless": headless,
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--window-size=1366,768",
-            ],
-        }
-        if proxy_cfg:
-            launch_kwargs["proxy"] = proxy_cfg
-
-        browser = p.chromium.launch(**launch_kwargs)
-        context = criar_contexto_padrao(browser)
-        page = context.new_page()
-        if stealth_sync:
-            stealth_sync(page)
-
-        try:
-            for idx_u, url_t in enumerate(urls_tentativa):
-                dbg(f"[Anker:{id_jogo}] Tentando {url_t}")
-                page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
-                aguardar_bloqueio_se_houver(page)
-
-                tit = page.title() or ""
-                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
-                corpo = (page.inner_text("body") or "").lower()
-                if "404" in tit.lower() and ("not found" in corpo or "não encontrada" in corpo):
-                    continue
-
-                if idx_u > 0 and not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
-                    continue
-
-                foto, screens = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="anker")
-                if foto or screens:
-                    return foto, screens
-
-            url_match = buscar_no_ankergames(page, id_jogo, nome_jogo)
-            if url_match:
-                dbg(f"[Anker:{id_jogo}] Abrindo match {url_match}")
-                page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
-                aguardar_bloqueio_se_houver(page)
-                foto, screens = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="anker")
-                if foto or screens:
-                    return foto, screens
-
-        except Exception as e:
-            print(f"⚠️ [Anker:{id_jogo}] Erro: {e}", flush=True)
-        finally:
-            browser.close()
-
-    return "", []
-
-
-def extrair_gamepcfull_imagens(id_jogo, nome_jogo="", url_origem="", url_extra="", headless=False, proxy_cfg=None):
-    urls_tentativa = []
-    for u_cand in (url_extra, url_origem):
-        if u_cand and "gamepcfull.com" in u_cand.lower() and u_cand.strip() not in urls_tentativa:
-            urls_tentativa.append(u_cand.strip())
-
-    for slg in gerar_variacoes_slug(id_jogo, nome_jogo):
-        for suffix in ("", "-elamigos", "-rune", "-goldberg"):
-            u = f"{GAMEPCFULL_BASE_URL}/{slg}{suffix}/"
-            if u not in urls_tentativa:
-                urls_tentativa.append(u)
-
-    with sync_playwright() as p:
-        launch_kwargs = {
-            "headless": headless,
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--window-size=1366,768",
-            ],
-        }
-        if proxy_cfg:
-            launch_kwargs["proxy"] = proxy_cfg
-
-        browser = p.chromium.launch(**launch_kwargs)
-        context = criar_contexto_padrao(browser)
-        page = context.new_page()
-        if stealth_sync:
-            stealth_sync(page)
-
-        try:
-            for idx_u, url_t in enumerate(urls_tentativa):
-                dbg(f"[GamePCFull:{id_jogo}] Tentando {url_t}")
-                page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
-                aguardar_bloqueio_se_houver(page)
-
-                tit = page.title() or ""
-                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
-                corpo = (page.inner_text("body") or "").lower()
-                if "page not found" in corpo or ("404" in tit.lower() and "not found" in corpo):
-                    continue
-
-                if idx_u > 0 and not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
-                    continue
-
-                foto, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="gamepcfull")
-                if foto or screens:
-                    return foto, screens
-
-            url_match = buscar_no_gamepcfull(page, id_jogo, nome_jogo)
-            if url_match:
-                dbg(f"[GamePCFull:{id_jogo}] Abrindo match {url_match}")
-                page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
-                aguardar_bloqueio_se_houver(page)
-                foto, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="gamepcfull")
-                if foto or screens:
-                    return foto, screens
-
-        except Exception as e:
-            print(f"⚠️ [GamePCFull:{id_jogo}] Erro: {e}", flush=True)
-        finally:
-            browser.close()
-
-    return "", []
-
-
-def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
+def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
     rolar_pagina_inteira(page)
 
     brutos = page.evaluate(
@@ -589,7 +445,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
     screenshots = [c["url"] for c in ordenadas]
 
     foto = ""
-    if modo_fonte == "anker":
+    if modo_fonte == "capa_prioritaria":
         for c in candidatas:
             if c["isOg"]:
                 foto = c["url"]
@@ -607,22 +463,260 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
     return foto, screenshots
 
 
+def extrair_capa_ankergames(id_jogo, nome_jogo="", url_extra="", headless=False, proxy_cfg=None):
+    """Puxa APENAS a capa do AnkerGames."""
+    urls_tentativa = []
+    if url_extra:
+        urls_tentativa.append(url_extra.strip())
+    for slg in gerar_variacoes_slug(id_jogo, nome_jogo):
+        u = f"{ANKER_BASE_URL}/game/{slg}/"
+        if u not in urls_tentativa:
+            urls_tentativa.append(u)
+
+    with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1366,768",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+
+        browser = p.chromium.launch(**launch_kwargs)
+        context = criar_contexto_padrao(browser)
+        page = context.new_page()
+        if stealth_sync:
+            stealth_sync(page)
+
+        try:
+            for idx_u, url_t in enumerate(urls_tentativa):
+                dbg(f"[Anker-Capa:{id_jogo}] Tentando {url_t}")
+                page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+
+                tit = page.title() or ""
+                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+                corpo = (page.inner_text("body") or "").lower()
+                if "404" in tit.lower() and ("not found" in corpo or "não encontrada" in corpo):
+                    continue
+
+                if idx_u > 0 and not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
+                    continue
+
+                foto, _ = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="capa_prioritaria")
+                if foto:
+                    return foto
+
+            url_match = buscar_por_url_ou_ui(
+                page,
+                ANKER_BASE_URL,
+                id_jogo,
+                nome_jogo,
+                rotas_busca=[f"{ANKER_BASE_URL}/search?q={{q}}", f"{ANKER_BASE_URL}/games?search={{q}}"],
+                seletor_links="a[href*='/game/']",
+                ignora_genre=True,
+            )
+            if url_match:
+                dbg(f"[Anker-Capa:{id_jogo}] Abrindo {url_match}")
+                page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+                foto, _ = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="capa_prioritaria")
+                if foto:
+                    return foto
+
+        except Exception as e:
+            print(f"⚠️ [Anker-Capa:{id_jogo}] Erro: {e}", flush=True)
+        finally:
+            browser.close()
+
+    return ""
+
+
+def extrair_capa_gamedrive(id_jogo, nome_jogo="", url_extra="", headless=False, proxy_cfg=None):
+    """Puxa APENAS a capa do GameDrive (fallback quando AnkerGames não retorna capa)."""
+    urls_tentativa = []
+    if url_extra:
+        urls_tentativa.append(url_extra.strip())
+    for slg in gerar_variacoes_slug(id_jogo, nome_jogo):
+        for prefixo in ("/game/", "/"):
+            u = f"{GAMEDRIVE_BASE_URL}{prefixo}{slg}/"
+            if u not in urls_tentativa:
+                urls_tentativa.append(u)
+
+    with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1366,768",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+
+        browser = p.chromium.launch(**launch_kwargs)
+        context = criar_contexto_padrao(browser)
+        page = context.new_page()
+        if stealth_sync:
+            stealth_sync(page)
+
+        try:
+            for idx_u, url_t in enumerate(urls_tentativa):
+                dbg(f"[GameDrive-Capa:{id_jogo}] Tentando {url_t}")
+                page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+
+                tit = page.title() or ""
+                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+                corpo = (page.inner_text("body") or "").lower()
+                if "404" in tit.lower() and ("not found" in corpo or "não encontrada" in corpo):
+                    continue
+
+                if idx_u > 0 and not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
+                    continue
+
+                foto, _ = _coletar_imagens_dom(page, GAMEDRIVE_BASE_URL, modo_fonte="capa_prioritaria")
+                if foto:
+                    return foto
+
+            url_match = buscar_por_url_ou_ui(
+                page,
+                GAMEDRIVE_BASE_URL,
+                id_jogo,
+                nome_jogo,
+                rotas_busca=[f"{GAMEDRIVE_BASE_URL}/?s={{q}}", f"{GAMEDRIVE_BASE_URL}/search?q={{q}}"],
+                seletor_links="a[href*='gamedrive.org/'], a[href*='/game/']",
+                ignora_genre=False,
+            )
+            if url_match:
+                dbg(f"[GameDrive-Capa:{id_jogo}] Abrindo {url_match}")
+                page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+                foto, _ = _coletar_imagens_dom(page, GAMEDRIVE_BASE_URL, modo_fonte="capa_prioritaria")
+                if foto:
+                    return foto
+
+        except Exception as e:
+            print(f"⚠️ [GameDrive-Capa:{id_jogo}] Erro: {e}", flush=True)
+        finally:
+            browser.close()
+
+    return ""
+
+
+def extrair_screens_gamepcfull(id_jogo, nome_jogo="", url_origem="", url_extra="", headless=False, proxy_cfg=None):
+    """Puxa APENAS screenshots do GamePCFull."""
+    urls_tentativa = []
+    for u_cand in (url_extra, url_origem):
+        if u_cand and "gamepcfull.com" in u_cand.lower() and u_cand.strip() not in urls_tentativa:
+            urls_tentativa.append(u_cand.strip())
+
+    for slg in gerar_variacoes_slug(id_jogo, nome_jogo):
+        for suffix in ("", "-elamigos", "-rune", "-goldberg"):
+            u = f"{GAMEPCFULL_BASE_URL}/{slg}{suffix}/"
+            if u not in urls_tentativa:
+                urls_tentativa.append(u)
+
+    with sync_playwright() as p:
+        launch_kwargs = {
+            "headless": headless,
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1366,768",
+            ],
+        }
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
+
+        browser = p.chromium.launch(**launch_kwargs)
+        context = criar_contexto_padrao(browser)
+        page = context.new_page()
+        if stealth_sync:
+            stealth_sync(page)
+
+        try:
+            for idx_u, url_t in enumerate(urls_tentativa):
+                dbg(f"[GamePCFull-Screens:{id_jogo}] Tentando {url_t}")
+                page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+
+                tit = page.title() or ""
+                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+                corpo = (page.inner_text("body") or "").lower()
+                if "page not found" in corpo or ("404" in tit.lower() and "not found" in corpo):
+                    continue
+
+                if idx_u > 0 and not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
+                    continue
+
+                _, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="screens")
+                if screens:
+                    return screens
+
+            url_match = buscar_por_url_ou_ui(
+                page,
+                GAMEPCFULL_BASE_URL,
+                id_jogo,
+                nome_jogo,
+                rotas_busca=[f"{GAMEPCFULL_BASE_URL}/?s={{q}}"],
+                seletor_links="article a[href*='gamepcfull.com/'], h2 a[href*='gamepcfull.com/'], .entry-title a",
+                ignora_genre=False,
+            )
+            if url_match:
+                dbg(f"[GamePCFull-Screens:{id_jogo}] Abrindo {url_match}")
+                page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
+                aguardar_bloqueio_se_houver(page)
+                _, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="screens")
+                if screens:
+                    return screens
+
+        except Exception as e:
+            print(f"⚠️ [GamePCFull-Screens:{id_jogo}] Erro: {e}", flush=True)
+        finally:
+            browser.close()
+
+    return []
+
+
 def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, headless=False):
+    """
+    Regras finais:
+    - Capa (foto): prioridade máxima do AnkerGames -> fallback GameDrive (só capa).
+    - Screenshots (screenshots): prioridade do GamePCFull (até 4 screenshots), completando com extras se necessário.
+    """
     proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
     u_anker_extra = (extra_urls or {}).get("anker", "")
+    u_gdrive_extra = (extra_urls or {}).get("gamedrive", "")
     u_gpc_extra = (extra_urls or {}).get("gamepcfull", "")
 
-    foto_anker, scrn_anker = "", []
+    foto_anker = ""
     for proxy_cfg in proxies:
-        foto_anker, scrn_anker = extrair_ankergames_imagens(
+        foto_anker = extrair_capa_ankergames(
             id_jogo, nome_jogo=nome_jogo, url_extra=u_anker_extra, headless=headless, proxy_cfg=proxy_cfg
         )
-        if foto_anker or scrn_anker:
+        if foto_anker:
             break
 
-    foto_gpc, scrn_gpc = "", []
+    foto_gdrive = ""
+    if not foto_anker:
+        for proxy_cfg in proxies:
+            foto_gdrive = extrair_capa_gamedrive(
+                id_jogo, nome_jogo=nome_jogo, url_extra=u_gdrive_extra, headless=headless, proxy_cfg=proxy_cfg
+            )
+            if foto_gdrive:
+                break
+
+    scrn_gpc = []
     for proxy_cfg in proxies:
-        foto_gpc, scrn_gpc = extrair_gamepcfull_imagens(
+        scrn_gpc = extrair_screens_gamepcfull(
             id_jogo,
             nome_jogo=nome_jogo,
             url_origem=url_origem,
@@ -630,14 +724,16 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, 
             headless=headless,
             proxy_cfg=proxy_cfg,
         )
-        if foto_gpc or scrn_gpc:
+        if scrn_gpc:
             break
 
-    foto_final = foto_anker or foto_gpc
+    foto_final = foto_anker or foto_gdrive
+    fonte_foto = "ankergames" if foto_anker else ("gamedrive" if foto_gdrive else "")
 
     screenshots_final = []
     vistas = set()
 
+    # Até 4 screenshots do GamePCFull
     for u in scrn_gpc:
         if len(screenshots_final) >= MAX_SCRN_GAMEPCFULL:
             break
@@ -645,29 +741,22 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, 
             vistas.add(u)
             screenshots_final.append(u)
 
-    adicionadas_anker = 0
-    for u in scrn_anker:
-        if adicionadas_anker >= MAX_SCRN_ANKER:
+    # Se GamePCFull tiver menos de 4, pode completar com até 2 extras da capa caso disponível e diferente
+    extras_candidatas = [x for x in (foto_anker, foto_gdrive) if x and x != foto_final]
+    adicionadas_extra = 0
+    for u in extras_candidatas:
+        if adicionadas_extra >= MAX_SCRN_EXTRA or len(screenshots_final) >= (MAX_SCRN_GAMEPCFULL + MAX_SCRN_EXTRA):
             break
-        if u and u not in vistas:
+        if u not in vistas:
             vistas.add(u)
             screenshots_final.append(u)
-            adicionadas_anker += 1
-
-    if len(screenshots_final) < (MAX_SCRN_GAMEPCFULL + MAX_SCRN_ANKER):
-        for u in (scrn_gpc + scrn_anker):
-            if len(screenshots_final) >= (MAX_SCRN_GAMEPCFULL + MAX_SCRN_ANKER):
-                break
-            if u and u not in vistas:
-                vistas.add(u)
-                screenshots_final.append(u)
+            adicionadas_extra += 1
 
     return {
         "foto": foto_final,
         "screenshots": screenshots_final,
-        "fonte_foto": "ankergames" if foto_anker else ("gamepcfull" if foto_gpc else ""),
+        "fonte_foto": fonte_foto,
         "qtd_gpc": len([u for u in scrn_gpc if u in screenshots_final]),
-        "qtd_anker": len([u for u in scrn_anker if u in screenshots_final]),
     }
 
 
@@ -696,8 +785,7 @@ def atualizar_imagens_no_firebase(id_jogo, dados_jogo, resultado_img):
     obter_ref_firebase(id_jogo).update(patch)
     print(
         f"✅ [{id_jogo}] Atualizado por cima | Capa: {resultado_img.get('fonte_foto') or '-'} | "
-        f"Screenshots: {len(screens_novas)} (GamePCFull: {resultado_img.get('qtd_gpc', 0)}, "
-        f"Anker: {resultado_img.get('qtd_anker', 0)})",
+        f"Screenshots (GamePCFull): {resultado_img.get('qtd_gpc', 0)} (Total: {len(screens_novas)})",
         flush=True,
     )
     return True
