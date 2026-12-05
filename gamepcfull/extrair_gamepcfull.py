@@ -28,6 +28,13 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "gamepcfull.com",
+    "usrpubtrk.com",
+    "rarlab.com",
+    "7-zip.org",
+    "ezbsystems.com",
+    "daemon-tools.cc",
+    "support.microsoft.com",
+    "gravatar.com",
     "store.steampowered.com",
     "steamdb.info",
     "facebook.com",
@@ -73,6 +80,11 @@ MAPA_SERVIDORES = {
     "filesyard": ("filesyard.com",),
     "fileditch": ("fileditch.com",),
 }
+
+DOMINIOS_HOST_VALIDOS = tuple(
+    {dom for tupla in MAPA_SERVIDORES.values() for dom in tupla}
+    | {"filecrypt.cc", "filecrypt.co", "keeplinks.org", "keeplinks.co"}
+)
 
 
 def dbg(msg):
@@ -148,7 +160,7 @@ def normalizar_chave_srv(rotulo):
         return "viking"
     if limpo == "datanode":
         return "datanodes"
-    return limpo or "servidor"
+    return limpo
 
 
 def url_invalida_ou_anuncio(url):
@@ -160,6 +172,13 @@ def url_invalida_ou_anuncio(url):
     if u.endswith((".css", ".js", ".woff", ".woff2", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")):
         return True
     return False
+
+
+def url_e_host_valido(url):
+    if url_invalida_ou_anuncio(url):
+        return False
+    u = url.lower().strip()
+    return any(dom in u for dom in DOMINIOS_HOST_VALIDOS)
 
 
 def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo):
@@ -274,21 +293,21 @@ def aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil, max_seg=
 
 def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="desktop"):
     href_direto = (locator_el.get_attribute("href") or "").strip()
-    if href_direto and not url_invalida_ou_anuncio(href_direto) and "gamepcfull.com" not in href_direto.lower():
+    if href_direto and url_e_host_valido(href_direto):
         return href_direto
 
     capturadas = []
 
     def _on_req(req):
         u = (req.url or "").strip()
-        if u.startswith("http") and not url_invalida_ou_anuncio(u) and u not in capturadas:
+        if url_e_host_valido(u) and u not in capturadas:
             capturadas.append(u)
 
     def _on_resp(resp):
         u = (resp.url or "").strip()
         loc = (resp.headers.get("location") or "").strip()
         for cand in (u, loc):
-            if cand and cand.startswith("http") and not url_invalida_ou_anuncio(cand) and cand not in capturadas:
+            if cand and url_e_host_valido(cand) and cand not in capturadas:
                 capturadas.append(cand)
 
     page.on("request", _on_req)
@@ -316,8 +335,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
             for p_ext in list(context.pages):
                 if p_ext not in paginas_seguras:
                     u_ex = (p_ext.url or "").strip()
-                    low_ex = u_ex.lower()
-                    if u_ex.startswith("http") and "gamepcfull.com" not in low_ex and not url_invalida_ou_anuncio(u_ex):
+                    if url_e_host_valido(u_ex):
                         try:
                             p_ext.close()
                         except Exception:
@@ -329,7 +347,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
                         pass
 
             for uc in capturadas:
-                if "gamepcfull.com" not in uc.lower():
+                if url_e_host_valido(uc):
                     return uc
     finally:
         try:
@@ -338,12 +356,12 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
         except Exception:
             pass
 
-    return href_direto if href_direto.startswith("http") else ""
+    return href_direto if url_e_host_valido(href_direto) else ""
 
 
 def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     """
-    Extrai todas as seções separadas no Firebase:
+    Extrai apenas hosts válidos das seções Filecrypt, Keeplinks e SingleLink:
     - filecrypt_<servidor>
     - keeplinks_<servidor>
     - single_<servidor>
@@ -361,6 +379,9 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     if (/^filecrypt:?$/i.test(txt)) currentSection = 'filecrypt';
                     else if (/^keeplinks:?$/i.test(txt)) currentSection = 'keeplinks';
                     else if (/^singlelink:?$/i.test(txt)) currentSection = 'singlelink';
+                    else if (/^(installation guide|comments|leave a reply|related posts)$/i.test(txt)) {
+                        currentSection = '';
+                    }
                 }
                 if (el.tagName.toLowerCase() === 'a') {
                     const label = (el.innerText || '').trim();
@@ -379,22 +400,22 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         sec = item.get("section")
         lbl = (item.get("label") or "").strip()
         href = (item.get("href") or "").strip()
-        if sec in secoes and lbl:
-            secoes[sec].append((lbl, href))
+        chave_base = normalizar_chave_srv(lbl)
+        if sec in secoes and chave_base in MAPA_SERVIDORES:
+            secoes[sec].append((lbl, chave_base, href))
 
     links_final = {}
 
     def _processar_secao(itens, prefixo):
-        for rotulo, href_ini in itens:
-            chave_base = normalizar_chave_srv(rotulo)
+        for rotulo, chave_base, href_ini in itens:
             chave_srv = f"{prefixo}{chave_base}"
             loc = page.locator("a").filter(has_text=re.compile(rf"^\s*{re.escape(rotulo)}\s*$", re.I)).first
             url_capt = ""
             if loc.count() > 0:
                 url_capt = clicar_e_capturar_url(loc, page, context, paginas_seguras, perfil)
-            if not url_capt and href_ini.startswith("http") and not url_invalida_ou_anuncio(href_ini):
+            if not url_capt and url_e_host_valido(href_ini):
                 url_capt = href_ini
-            if url_capt and not url_invalida_ou_anuncio(url_capt):
+            if url_capt and url_e_host_valido(url_capt):
                 prev = links_final.get(chave_srv)
                 if prev is None:
                     links_final[chave_srv] = url_capt
@@ -408,23 +429,6 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     _processar_secao(secoes["filecrypt"], prefixo="filecrypt_")
     _processar_secao(secoes["keeplinks"], prefixo="keeplinks_")
     _processar_secao(secoes["singlelink"], prefixo="single_")
-
-    if not links_final:
-        anchors = page.locator("a")
-        for i in range(min(anchors.count(), 50)):
-            a = anchors.nth(i)
-            try:
-                if not a.is_visible():
-                    continue
-                rot = (a.inner_text(timeout=500) or "").strip()
-                if normalizar_chave_srv(rot) in MAPA_SERVIDORES:
-                    u = clicar_e_capturar_url(a, page, context, paginas_seguras, perfil)
-                    if u:
-                        ch = normalizar_chave_srv(rot)
-                        if ch not in links_final:
-                            links_final[ch] = u
-            except Exception:
-                continue
 
     return links_final
 
@@ -501,11 +505,29 @@ def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobil
     return ultimo
 
 
+def _sanitizar_links_finais(links_dict):
+    limpos = {}
+    for k, v in (links_dict or {}).items():
+        if isinstance(v, str) and url_e_host_valido(v):
+            limpos[k] = v.strip()
+        elif isinstance(v, dict):
+            partes_ok = {}
+            idx = 1
+            for _, sub_u in v.items():
+                u_s = str(sub_u or "").strip()
+                if url_e_host_valido(u_s):
+                    partes_ok[f"parte_{idx}"] = u_s
+                    idx += 1
+            if partes_ok:
+                limpos[k] = partes_ok if len(partes_ok) > 1 else partes_ok["parte_1"]
+    return limpos
+
+
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    links_novos = dados.get("links") or {}
+    links_novos = _sanitizar_links_finais(dados.get("links") or {})
     if not links_novos:
-        print(f"⚠️ Nenhum link capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
+        print(f"⚠️ Nenhum link válido capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
     ref = obter_ref_firebase(id_jogo)
@@ -518,8 +540,8 @@ def salvar_firebase(dados, modo="novo"):
             print(f"⏩ '{id_jogo}' não cadastrado ainda (modo atualizar ignora novos).", flush=True)
             return True
 
-        links_antigos = atual.get("links") or {}
-        links_finais = dict(links_antigos) if isinstance(links_antigos, dict) else {}
+        links_antigos = _sanitizar_links_finais(atual.get("links") or {})
+        links_finais = dict(links_antigos)
         mudou_link = False
         for k, v_novo in links_novos.items():
             if v_novo and v_novo != links_finais.get(k):
