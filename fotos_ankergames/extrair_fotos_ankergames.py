@@ -30,7 +30,7 @@ GAMEDRIVE_BASE_URL = "https://gamedrive.org"
 GAMEPCFULL_BASE_URL = "https://gamepcfull.com"
 
 MAX_SCRN_GAMEPCFULL = 4
-MAX_SCRN_EXTRA = 2
+MAX_SCRN_ANKER = 2
 
 PALAVRAS_IGNORADAS_MATCH = {
     "free", "download", "full", "game", "pc", "edition", "limited", "deluxe", "ultimate",
@@ -49,6 +49,13 @@ TERMOS_IMAGEM_LIXO = (
     "gravatar",
     "pixel.wp.com",
     "data:image",
+    "i.cybar.to",
+    "join.png",
+    "join-our",
+    "discord",
+    "telegram",
+    "support",
+    "request",
 )
 
 
@@ -146,7 +153,6 @@ def carregar_urls_extras():
 
 
 def limpar_nome_busca(id_jogo, nome_jogo=""):
-    """Retorna apenas o nome comum do jogo para pesquisa (ex: 'FIFA 17', 'FIFA 27', 'Forza Horizon 6')."""
     fonte = (nome_jogo or "").strip()
     if fonte:
         fonte = re.split(r"[/\[\(]", fonte)[0].strip()
@@ -356,6 +362,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
 
     brutos = page.evaluate(
         """() => {
+            const badWords = ['join our groups', 'facing any issue', 'request something', 'discord', 'telegram'];
             const imgs = Array.from(document.querySelectorAll('img')).map(img => {
                 const rect = img.getBoundingClientRect();
                 const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
@@ -370,9 +377,11 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
                     || img.getAttribute('data-src')
                     || img.getAttribute('src')
                     || '';
+                const alt = (img.getAttribute('alt') || '').toLowerCase();
                 const parentEl = img.closest('section, div, article, figure');
                 const parentTxt = (parentEl ? parentEl.innerText : '').toLowerCase();
                 const inNavOrFooter = Boolean(img.closest('header, nav, footer, aside, .sidebar, .related-posts'));
+                const isSupportBanner = badWords.some(w => alt.includes(w) || parentTxt.includes(w));
                 const lowSrc = src.toLowerCase();
                 const isWpScreenshot = lowSrc.includes('wp.com') || lowSrc.includes('/wp-content/uploads/') || lowSrc.includes('screenshot');
                 return {
@@ -380,6 +389,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
                     w: img.naturalWidth || rect.width || 0,
                     h: img.naturalHeight || rect.height || 0,
                     inNavOrFooter,
+                    isSupportBanner,
                     inGallery: isWpScreenshot || parentTxt.includes('capturas de tela') || parentTxt.includes('screenshots') || parentTxt.includes('galeria')
                 };
             });
@@ -413,7 +423,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
         candidatas.append({"url": og_limpa, "w": 900, "h": 500, "inGallery": False, "isOg": True})
 
     for item in brutos.get("imgs") or []:
-        if item.get("inNavOrFooter"):
+        if item.get("inNavOrFooter") or item.get("isSupportBanner"):
             continue
         u = limpar_url_imagem(item.get("src") or "", base_url)
         if not u or u in vistas:
@@ -687,6 +697,10 @@ def extrair_screens_gamepcfull(id_jogo, nome_jogo="", url_origem="", url_extra="
 
 
 def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, headless=False):
+    """
+    - Capa (foto): prioridade máxima AnkerGames -> fallback GameDrive (só capa).
+    - Screenshots (screenshots): GamePCFull (até 4 screenshots), sem usar GameDrive como screenshot.
+    """
     proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
     u_anker_extra = (extra_urls or {}).get("anker", "")
     u_gdrive_extra = (extra_urls or {}).get("gamedrive", "")
@@ -731,25 +745,15 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, 
     for u in scrn_gpc:
         if len(screenshots_final) >= MAX_SCRN_GAMEPCFULL:
             break
-        if u and u not in vistas:
+        if u and u not in vistas and u != foto_final:
             vistas.add(u)
             screenshots_final.append(u)
-
-    extras_candidatas = [x for x in (foto_anker, foto_gdrive) if x and x != foto_final]
-    adicionadas_extra = 0
-    for u in extras_candidatas:
-        if adicionadas_extra >= MAX_SCRN_EXTRA or len(screenshots_final) >= (MAX_SCRN_GAMEPCFULL + MAX_SCRN_EXTRA):
-            break
-        if u not in vistas:
-            vistas.add(u)
-            screenshots_final.append(u)
-            adicionadas_extra += 1
 
     return {
         "foto": foto_final,
         "screenshots": screenshots_final,
         "fonte_foto": fonte_foto,
-        "qtd_gpc": len([u for u in scrn_gpc if u in screenshots_final]),
+        "qtd_gpc": len(screenshots_final),
     }
 
 
