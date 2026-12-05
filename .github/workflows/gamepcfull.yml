@@ -1,0 +1,68 @@
+name: GamePCFull Sync
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      url_jogo:
+        description: "URL do jogo no GamePCFull (vazio = atualizar todos)"
+        required: false
+        default: ""
+      modo:
+        description: "Modo de execução (novo ou atualizar)"
+        required: false
+        default: "atualizar"
+      perfil:
+        description: "Perfil do navegador (desktop, mobile ou ambos)"
+        required: false
+        default: "desktop"
+      forcar:
+        description: "Forçar gravação no Firebase (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  extrair-gamepcfull:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências
+        run: |
+          pip install --upgrade pip
+          pip install firebase-admin playwright playwright-stealth
+          python -m playwright install chromium --with-deps
+
+      - name: Executar GamePCFull Extractor
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          PROXY_SERVER: ${{ secrets.PROXY_SERVER }}
+          DEBUG: "1"
+        run: |
+          URL_ARG="${{ github.event.inputs.url_jogo }}"
+          MODO_ARG="${{ github.event.inputs.modo }}"
+          PERFIL_ARG="${{ github.event.inputs.perfil }}"
+          FORCAR_ARG="${{ github.event.inputs.forcar }}"
+
+          [ -z "$MODO_ARG" ] && MODO_ARG="atualizar"
+          [ -z "$PERFIL_ARG" ] && PERFIL_ARG="desktop"
+
+          EXTRA_FLAGS=""
+          if [ "$FORCAR_ARG" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --force"
+          fi
+
+          if [ -n "$URL_ARG" ]; then
+            python gamepcfull/extrair_gamepcfull.py "$URL_ARG" --modo=novo --perfil="$PERFIL_ARG" --headed $EXTRA_FLAGS
+          else
+            python gamepcfull/extrair_gamepcfull.py --modo="$MODO_ARG" --perfil="$PERFIL_ARG" --headed $EXTRA_FLAGS
+          fi
