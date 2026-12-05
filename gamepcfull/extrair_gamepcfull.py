@@ -291,9 +291,9 @@ def aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil, max_seg=
     return False
 
 
-def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="desktop"):
+def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="desktop", forcar_clique=False):
     href_direto = (locator_el.get_attribute("href") or "").strip()
-    if href_direto and url_e_host_valido(href_direto):
+    if not forcar_clique and href_direto and url_e_host_valido(href_direto):
         return href_direto
 
     capturadas = []
@@ -330,7 +330,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
                 except Exception:
                     pass
 
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1300)
 
             for p_ext in list(context.pages):
                 if p_ext not in paginas_seguras:
@@ -361,38 +361,53 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
 
 def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     """
-    Organiza cada seção dentro da sua própria casa em links:
-    {
-      "filecrypt": { "1fichier": "...", "gofile": "...", ... },
-      "keeplinks": { "1fichier": "...", "gofile": "...", ... },
-      "single":    { "1fichier": "...", "viking": "...", "gofile": "..." }
-    }
+    Extrai os links de cada seção mantendo `filecrypt`, `keeplinks` e `single` separados,
+    marcando cada `<a>` com um atributo temporário por seção para que `single` clique
+    exatamente nos links da linha/bloco SingleLink.
     """
     blocos = page.evaluate(
         """() => {
             const out = [];
-            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
             let currentSection = '';
-            while (walker.nextNode()) {
-                const el = walker.currentNode;
+            let counter = 0;
+
+            const all = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,p,div,li,ul,a'));
+            for (const el of all) {
                 const tag = el.tagName.toLowerCase();
-                if (['h1','h2','h3','h4','strong','b','p','div','li'].includes(tag)) {
-                    const txt = (el.innerText || '').trim();
-                    if (/^filecrypt:?$/i.test(txt)) currentSection = 'filecrypt';
-                    else if (/^keeplinks:?$/i.test(txt)) currentSection = 'keeplinks';
-                    else if (/^singlelink:?$/i.test(txt)) currentSection = 'single';
-                    else if (/^(installation guide|comments|leave a reply|related posts)$/i.test(txt)) {
+                if (tag !== 'a') {
+                    const directText = (el.innerText || '').trim();
+                    const firstLine = directText.split('\\n')[0].trim();
+                    if (/^filecrypt:?$/i.test(firstLine)) {
+                        currentSection = 'filecrypt';
+                        continue;
+                    }
+                    if (/^keeplinks:?$/i.test(firstLine)) {
+                        currentSection = 'keeplinks';
+                        continue;
+                    }
+                    if (/^singlelink:?$/i.test(firstLine)) {
+                        currentSection = 'single';
+                        continue;
+                    }
+                    if (/^(installation guide|comments|leave a reply|related posts)$/i.test(firstLine)) {
                         currentSection = '';
+                        continue;
                     }
                 }
-                if (el.tagName.toLowerCase() === 'a') {
+
+                if (tag === 'a' && currentSection) {
                     const label = (el.innerText || '').trim();
                     const href = (el.getAttribute('href') || '').trim();
-                    if (label && currentSection) {
-                        const occurrence = out.filter(
-                            x => x.section === currentSection && x.label.toLowerCase() === label.toLowerCase()
-                        ).length;
-                        out.push({ section: currentSection, label, href, occurrence });
+                    if (label) {
+                        counter += 1;
+                        const attrName = 'data-gpc-sec-idx';
+                        el.setAttribute(attrName, String(counter));
+                        out.push({
+                            section: currentSection,
+                            label,
+                            href,
+                            secIdx: String(counter)
+                        });
                     }
                 }
             }
@@ -405,10 +420,10 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         sec = item.get("section")
         lbl = (item.get("label") or "").strip()
         href = (item.get("href") or "").strip()
-        occ = int(item.get("occurrence") or 0)
+        sec_idx = (item.get("secIdx") or "").strip()
         chave_srv = normalizar_chave_srv(lbl)
-        if sec in secoes and chave_srv in MAPA_SERVIDORES:
-            secoes[sec].append((lbl, chave_srv, href, occ))
+        if sec in secoes and chave_srv in MAPA_SERVIDORES and sec_idx:
+            secoes[sec].append((lbl, chave_srv, href, sec_idx))
 
     links_organizados = {}
 
@@ -416,14 +431,18 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         if not itens:
             continue
         mapa_sec = {}
-        for rotulo, chave_srv, href_ini, occ in itens:
-            candidatos = page.locator("a").filter(
-                has_text=re.compile(rf"^\s*{re.escape(rotulo)}\s*$", re.I)
-            )
+        for rotulo, chave_srv, href_ini, sec_idx in itens:
+            loc = page.locator(f"a[data-gpc-sec-idx='{sec_idx}']").first
             url_capt = ""
-            if candidatos.count() > 0:
-                idx = occ if occ < candidatos.count() else candidatos.count() - 1
-                url_capt = clicar_e_capturar_url(candidatos.nth(idx), page, context, paginas_seguras, perfil)
+            if loc.count() > 0:
+                url_capt = clicar_e_capturar_url(
+                    loc,
+                    page,
+                    context,
+                    paginas_seguras,
+                    perfil,
+                    forcar_clique=(sec_nome == "single"),
+                )
             if not url_capt and url_e_host_valido(href_ini):
                 url_capt = href_ini
             if url_capt and url_e_host_valido(url_capt):
