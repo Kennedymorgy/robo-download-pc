@@ -4,7 +4,7 @@ import sys
 import json
 import time
 import random
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, unquote
 import firebase_admin
 from firebase_admin import credentials, db
 from playwright.sync_api import sync_playwright
@@ -28,6 +28,7 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "gamepcfull.com",
+    "pixel.wp.com",
     "usrpubtrk.com",
     "rarlab.com",
     "7-zip.org",
@@ -90,6 +91,30 @@ DOMINIOS_HOST_VALIDOS = tuple(
 def dbg(msg):
     if DEBUG_MODE:
         print(f"   [DEBUG] {msg}", flush=True)
+
+
+def desembrulhar_url(url):
+    """Extrai a URL real caso venha encapsulada em pixel.wp.com (?u=...) ou com &r= colado."""
+    bruta = (url or "").strip()
+    if not bruta:
+        return ""
+
+    if "pixel.wp.com" in bruta.lower():
+        try:
+            parsed = urlparse(bruta)
+            qs = parse_qs(parsed.query)
+            if "u" in qs and qs["u"]:
+                bruta = unquote(qs["u"][0]).strip()
+            else:
+                m = re.search(r"[?&]u=([^&]+)", bruta, flags=re.I)
+                if m:
+                    bruta = unquote(m.group(1)).strip()
+        except Exception:
+            pass
+
+    # Remove lixo de rel/params colados no final após decodificação
+    bruta = re.split(r"(?:&|\?)r=(?:noopener|noreferrer|nofollow)", bruta, maxsplit=1, flags=re.I)[0].strip()
+    return bruta
 
 
 def parsear_proxy_unico(valor_bruto):
@@ -164,9 +189,10 @@ def normalizar_chave_srv(rotulo):
 
 
 def url_invalida_ou_anuncio(url):
-    if not url or not url.startswith(("http://", "https://", "magnet:")):
+    limpa = desembrulhar_url(url)
+    if not limpa or not limpa.startswith(("http://", "https://", "magnet:")):
         return True
-    u = url.lower().strip()
+    u = limpa.lower().strip()
     if any(bad in u for bad in DOMINIOS_IGNORADOS):
         return True
     if u.endswith((".css", ".js", ".woff", ".woff2", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")):
@@ -175,9 +201,10 @@ def url_invalida_ou_anuncio(url):
 
 
 def url_e_host_valido(url):
-    if url_invalida_ou_anuncio(url):
+    limpa = desembrulhar_url(url)
+    if url_invalida_ou_anuncio(limpa):
         return False
-    u = url.lower().strip()
+    u = limpa.lower().strip()
     return any(dom in u for dom in DOMINIOS_HOST_VALIDOS)
 
 
@@ -292,20 +319,20 @@ def aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil, max_seg=
 
 
 def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="desktop", forcar_clique=False):
-    href_direto = (locator_el.get_attribute("href") or "").strip()
+    href_direto = desembrulhar_url(locator_el.get_attribute("href") or "")
     if not forcar_clique and href_direto and url_e_host_valido(href_direto):
         return href_direto
 
     capturadas = []
 
     def _on_req(req):
-        u = (req.url or "").strip()
+        u = desembrulhar_url(req.url or "")
         if url_e_host_valido(u) and u not in capturadas:
             capturadas.append(u)
 
     def _on_resp(resp):
-        u = (resp.url or "").strip()
-        loc = (resp.headers.get("location") or "").strip()
+        u = desembrulhar_url(resp.url or "")
+        loc = desembrulhar_url(resp.headers.get("location") or "")
         for cand in (u, loc):
             if cand and url_e_host_valido(cand) and cand not in capturadas:
                 capturadas.append(cand)
@@ -334,7 +361,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
 
             for p_ext in list(context.pages):
                 if p_ext not in paginas_seguras:
-                    u_ex = (p_ext.url or "").strip()
+                    u_ex = desembrulhar_url(p_ext.url or "")
                     if url_e_host_valido(u_ex):
                         try:
                             p_ext.close()
@@ -360,11 +387,6 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
 
 
 def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
-    """
-    Extrai os links de cada seção mantendo `filecrypt`, `keeplinks` e `single` separados,
-    marcando cada `<a>` com um atributo temporário por seção para que `single` clique
-    exatamente nos links da linha/bloco SingleLink.
-    """
     blocos = page.evaluate(
         """() => {
             const out = [];
@@ -419,7 +441,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     for item in blocos:
         sec = item.get("section")
         lbl = (item.get("label") or "").strip()
-        href = (item.get("href") or "").strip()
+        href = desembrulhar_url(item.get("href") or "")
         sec_idx = (item.get("secIdx") or "").strip()
         chave_srv = normalizar_chave_srv(lbl)
         if sec in secoes and chave_srv in MAPA_SERVIDORES and sec_idx:
@@ -445,6 +467,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                 )
             if not url_capt and url_e_host_valido(href_ini):
                 url_capt = href_ini
+            url_capt = desembrulhar_url(url_capt)
             if url_capt and url_e_host_valido(url_capt):
                 prev = mapa_sec.get(chave_srv)
                 if prev is None:
@@ -546,13 +569,15 @@ def _sanitizar_links_organizados(links_obj):
             chave_srv = normalizar_chave_srv(srv)
             if not chave_srv:
                 continue
-            if isinstance(val, str) and url_e_host_valido(val):
-                mapa_limpo[chave_srv] = val.strip()
+            if isinstance(val, str):
+                u_limpa = desembrulhar_url(val)
+                if url_e_host_valido(u_limpa):
+                    mapa_limpo[chave_srv] = u_limpa
             elif isinstance(val, dict):
                 partes_ok = {}
                 idx = 1
                 for _, sub_u in val.items():
-                    u_s = str(sub_u or "").strip()
+                    u_s = desembrulhar_url(str(sub_u or ""))
                     if url_e_host_valido(u_s):
                         partes_ok[f"parte_{idx}"] = u_s
                         idx += 1
