@@ -146,6 +146,7 @@ def carregar_urls_extras():
 
 
 def limpar_nome_busca(id_jogo, nome_jogo=""):
+    """Retorna apenas o nome comum do jogo para pesquisa (ex: 'FIFA 17', 'FIFA 27', 'Forza Horizon 6')."""
     fonte = (nome_jogo or "").strip()
     if fonte:
         fonte = re.split(r"[/\[\(]", fonte)[0].strip()
@@ -279,7 +280,7 @@ def buscar_por_url_ou_ui(page, base_url, id_jogo, nome_jogo, rotas_busca, seleto
     for rota_tpl in rotas_busca:
         try:
             url_r = rota_tpl.format(q=quote_plus(termo))
-            dbg(f"Buscando via URL: {url_r}")
+            dbg(f"Pesquisando '{termo}' via URL: {url_r}")
             page.goto(url_r, wait_until="domcontentloaded", timeout=60000)
             aguardar_bloqueio_se_houver(page)
             page.wait_for_timeout(1200)
@@ -295,7 +296,7 @@ def buscar_por_url_ou_ui(page, base_url, id_jogo, nome_jogo, rotas_busca, seleto
             pass
 
     try:
-        dbg(f"Abrindo home {base_url} para pesquisar '{termo}'...")
+        dbg(f"Abrindo {base_url} para pesquisar apenas '{termo}'...")
         page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
         aguardar_bloqueio_se_houver(page)
         page.wait_for_timeout(1000)
@@ -372,12 +373,14 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
                 const parentEl = img.closest('section, div, article, figure');
                 const parentTxt = (parentEl ? parentEl.innerText : '').toLowerCase();
                 const inNavOrFooter = Boolean(img.closest('header, nav, footer, aside, .sidebar, .related-posts'));
+                const lowSrc = src.toLowerCase();
+                const isWpScreenshot = lowSrc.includes('wp.com') || lowSrc.includes('/wp-content/uploads/') || lowSrc.includes('screenshot');
                 return {
                     src,
                     w: img.naturalWidth || rect.width || 0,
                     h: img.naturalHeight || rect.height || 0,
                     inNavOrFooter,
-                    inGallery: parentTxt.includes('capturas de tela') || parentTxt.includes('screenshots') || parentTxt.includes('galeria')
+                    inGallery: isWpScreenshot || parentTxt.includes('capturas de tela') || parentTxt.includes('screenshots') || parentTxt.includes('galeria')
                 };
             });
 
@@ -464,7 +467,6 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="capa"):
 
 
 def extrair_capa_ankergames(id_jogo, nome_jogo="", url_extra="", headless=False, proxy_cfg=None):
-    """Puxa APENAS a capa do AnkerGames."""
     urls_tentativa = []
     if url_extra:
         urls_tentativa.append(url_extra.strip())
@@ -521,7 +523,7 @@ def extrair_capa_ankergames(id_jogo, nome_jogo="", url_extra="", headless=False,
                 ignora_genre=True,
             )
             if url_match:
-                dbg(f"[Anker-Capa:{id_jogo}] Abrindo {url_match}")
+                dbg(f"[Anker-Capa:{id_jogo}] Entrando no jogo: {url_match}")
                 page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
                 foto, _ = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="capa_prioritaria")
@@ -537,7 +539,6 @@ def extrair_capa_ankergames(id_jogo, nome_jogo="", url_extra="", headless=False,
 
 
 def extrair_capa_gamedrive(id_jogo, nome_jogo="", url_extra="", headless=False, proxy_cfg=None):
-    """Puxa APENAS a capa do GameDrive (fallback quando AnkerGames não retorna capa)."""
     urls_tentativa = []
     if url_extra:
         urls_tentativa.append(url_extra.strip())
@@ -595,7 +596,7 @@ def extrair_capa_gamedrive(id_jogo, nome_jogo="", url_extra="", headless=False, 
                 ignora_genre=False,
             )
             if url_match:
-                dbg(f"[GameDrive-Capa:{id_jogo}] Abrindo {url_match}")
+                dbg(f"[GameDrive-Capa:{id_jogo}] Entrando no jogo: {url_match}")
                 page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
                 foto, _ = _coletar_imagens_dom(page, GAMEDRIVE_BASE_URL, modo_fonte="capa_prioritaria")
@@ -611,7 +612,6 @@ def extrair_capa_gamedrive(id_jogo, nome_jogo="", url_extra="", headless=False, 
 
 
 def extrair_screens_gamepcfull(id_jogo, nome_jogo="", url_origem="", url_extra="", headless=False, proxy_cfg=None):
-    """Puxa APENAS screenshots do GamePCFull."""
     urls_tentativa = []
     for u_cand in (url_extra, url_origem):
         if u_cand and "gamepcfull.com" in u_cand.lower() and u_cand.strip() not in urls_tentativa:
@@ -671,7 +671,7 @@ def extrair_screens_gamepcfull(id_jogo, nome_jogo="", url_origem="", url_extra="
                 ignora_genre=False,
             )
             if url_match:
-                dbg(f"[GamePCFull-Screens:{id_jogo}] Abrindo {url_match}")
+                dbg(f"[GamePCFull-Screens:{id_jogo}] Entrando no jogo: {url_match}")
                 page.goto(url_match, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
                 _, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="screens")
@@ -687,11 +687,6 @@ def extrair_screens_gamepcfull(id_jogo, nome_jogo="", url_origem="", url_extra="
 
 
 def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, headless=False):
-    """
-    Regras finais:
-    - Capa (foto): prioridade máxima do AnkerGames -> fallback GameDrive (só capa).
-    - Screenshots (screenshots): prioridade do GamePCFull (até 4 screenshots), completando com extras se necessário.
-    """
     proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
     u_anker_extra = (extra_urls or {}).get("anker", "")
     u_gdrive_extra = (extra_urls or {}).get("gamedrive", "")
@@ -733,7 +728,6 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, 
     screenshots_final = []
     vistas = set()
 
-    # Até 4 screenshots do GamePCFull
     for u in scrn_gpc:
         if len(screenshots_final) >= MAX_SCRN_GAMEPCFULL:
             break
@@ -741,7 +735,6 @@ def combinar_midia_jogos(id_jogo, nome_jogo="", url_origem="", extra_urls=None, 
             vistas.add(u)
             screenshots_final.append(u)
 
-    # Se GamePCFull tiver menos de 4, pode completar com até 2 extras da capa caso disponível e diferente
     extras_candidatas = [x for x in (foto_anker, foto_gdrive) if x and x != foto_final]
     adicionadas_extra = 0
     for u in extras_candidatas:
@@ -774,6 +767,10 @@ def atualizar_imagens_no_firebase(id_jogo, dados_jogo, resultado_img):
     mudou = (foto_nova and foto_nova != foto_atual) or (screens_novas and screens_novas != screens_atuais)
     if not mudou and not FORCE_UPDATE:
         print(f"⏩ [{id_jogo}] Foto e screenshots já estão atualizados.", flush=True)
+        if foto_nova:
+            print(f"   🖼️ Capa ({resultado_img.get('fonte_foto') or '-'}): {foto_nova}", flush=True)
+        for idx_s, s_url in enumerate(screens_novas, 1):
+            print(f"   📸 Screenshot {idx_s}: {s_url}", flush=True)
         return True
 
     patch = {}
@@ -788,6 +785,10 @@ def atualizar_imagens_no_firebase(id_jogo, dados_jogo, resultado_img):
         f"Screenshots (GamePCFull): {resultado_img.get('qtd_gpc', 0)} (Total: {len(screens_novas)})",
         flush=True,
     )
+    if foto_nova:
+        print(f"   🖼️ Capa ({resultado_img.get('fonte_foto') or '-'}): {foto_nova}", flush=True)
+    for idx_s, s_url in enumerate(screens_novas, 1):
+        print(f"   📸 Screenshot {idx_s}: {s_url}", flush=True)
     return True
 
 
@@ -817,6 +818,8 @@ def processar_jogos(filtro_id="", headless=False):
     for id_item, item in alvos:
         nome_item = item.get("nome") or ""
         url_origem = item.get("url_origem") or ""
+        termo_limpo = limpar_nome_busca(id_item, nome_item)
+        dbg(f"Nome limpo de busca para '{id_item}': '{termo_limpo}'")
         extra_u = extras_mapa.get(id_item.lower(), {})
         res = combinar_midia_jogos(
             id_item,
