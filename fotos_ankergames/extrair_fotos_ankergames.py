@@ -28,6 +28,11 @@ GAMEPCFULL_BASE_URL = "https://gamepcfull.com"
 MAX_SCRN_GAMEPCFULL = 4
 MAX_SCRN_ANKER = 2
 
+PALAVRAS_IGNORADAS_MATCH = {
+    "free", "download", "full", "game", "pc", "edition", "limited",
+    "repak", "repack", "elamigos", "rune", "goldberg", "v1", "v2", "the", "of", "and"
+}
+
 TERMOS_IMAGEM_LIXO = (
     "logo",
     "favicon",
@@ -119,6 +124,43 @@ def limpar_url_imagem(src, base):
     return u
 
 
+def palavras_chave_jogo(id_jogo, nome_jogo):
+    base = f"{id_jogo or ''} {nome_jogo or ''}".lower()
+    tokens = re.findall(r"[a-z0-9]{2,}", base)
+    relevantes = []
+    for t in tokens:
+        if t in PALAVRAS_IGNORADAS_MATCH:
+            continue
+        if re.fullmatch(r"\d+[a-z]{1,2}", t):
+            continue
+        if t not in relevantes:
+            relevantes.append(t)
+    return relevantes
+
+
+def pagina_corresponde_ao_jogo(titulo_aba, h1_txt, url_atual, id_jogo, nome_jogo):
+    """Evita aceitar página de outro jogo quando o fallback cai em destaque/busca genérica."""
+    chaves = palavras_chave_jogo(id_jogo, nome_jogo)
+    if not chaves:
+        return False
+    alvo_txt = f"{titulo_aba or ''} {h1_txt or ''} {url_atual or ''}".lower()
+    alvo_limpo = re.sub(r"[^a-z0-9]+", " ", alvo_txt)
+
+    # Se tiver número relevante (ex: "17", "27", "6"), exige que ele apareça quando houver
+    numeros = [c for c in chaves if c.isdigit()]
+    palavras = [c for c in chaves if not c.isdigit()]
+
+    if numeros and not any(re.search(rf"\b{re.escape(n)}\b", alvo_limpo) for n in numeros):
+        return False
+
+    if palavras:
+        matches = sum(1 for p in palavras if re.search(rf"\b{re.escape(p)}\b", alvo_limpo))
+        necessario = 1 if len(palavras) == 1 else min(2, len(palavras))
+        return matches >= necessario
+
+    return True
+
+
 def aguardar_bloqueio_se_houver(page, max_seg=30):
     prazo = time.time() + max_seg
     while time.time() < prazo:
@@ -140,8 +182,8 @@ def rolar_pagina_inteira(page):
         for i in range(1, passos + 1):
             y = int((altura_total * i) / passos)
             page.evaluate(f"() => window.scrollTo(0, {y})")
-            page.wait_for_timeout(250)
-        page.wait_for_timeout(700)
+            page.wait_for_timeout(220)
+        page.wait_for_timeout(600)
     except Exception:
         pass
 
@@ -160,7 +202,6 @@ def criar_contexto_padrao(browser):
 
 
 def extrair_ankergames_imagens(id_jogo, nome_jogo="", headless=False, proxy_cfg=None):
-    """Retorna (foto_capa, lista_screenshots) do AnkerGames."""
     slug_id = re.sub(r"[^a-z0-9-]+", "-", (id_jogo or "").strip().lower()).strip("-")
     urls_tentativa = [f"{ANKER_BASE_URL}/game/{slug_id}/"]
 
@@ -194,9 +235,14 @@ def extrair_ankergames_imagens(id_jogo, nome_jogo="", headless=False, proxy_cfg=
                 page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
 
-                tit = (page.title() or "").lower()
+                tit = page.title() or ""
+                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
                 corpo = (page.inner_text("body") or "").lower()
-                if "404" in tit and ("not found" in corpo or "não encontrada" in corpo):
+                if "404" in tit.lower() and ("not found" in corpo or "não encontrada" in corpo):
+                    continue
+
+                if not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
+                    dbg(f"[Anker:{id_jogo}] Página '{tit}' não corresponde ao jogo, ignorando.")
                     continue
 
                 foto, screens = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="anker")
@@ -211,16 +257,23 @@ def extrair_ankergames_imagens(id_jogo, nome_jogo="", headless=False, proxy_cfg=
                 page.goto(url_busca, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
 
-                link_jogo = page.locator("a[href*='/game/']").first
-                if link_jogo.count() > 0:
-                    href_jogo = link_jogo.get_attribute("href") or ""
-                    url_final = urljoin(ANKER_BASE_URL, href_jogo)
-                    dbg(f"[Anker:{id_jogo}] Abrindo {url_final}")
-                    page.goto(url_final, wait_until="domcontentloaded", timeout=60000)
-                    aguardar_bloqueio_se_houver(page)
-                    foto, screens = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="anker")
-                    if foto or screens:
-                        return foto, screens
+                candidatos = page.locator("a[href*='/game/']")
+                total_c = min(candidatos.count(), 8)
+                for idx in range(total_c):
+                    el = candidatos.nth(idx)
+                    href_jogo = el.get_attribute("href") or ""
+                    txt_el = el.inner_text() or ""
+                    if "/game/" in href_jogo and pagina_corresponde_ao_jogo(txt_el, txt_el, href_jogo, id_jogo, nome_jogo):
+                        url_final = urljoin(ANKER_BASE_URL, href_jogo)
+                        dbg(f"[Anker:{id_jogo}] Abrindo match {url_final}")
+                        page.goto(url_final, wait_until="domcontentloaded", timeout=60000)
+                        aguardar_bloqueio_se_houver(page)
+                        tit2 = page.title() or ""
+                        h1_2 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+                        if pagina_corresponde_ao_jogo(tit2, h1_2, page.url, id_jogo, nome_jogo):
+                            foto, screens = _coletar_imagens_dom(page, ANKER_BASE_URL, modo_fonte="anker")
+                            if foto or screens:
+                                return foto, screens
 
         except Exception as e:
             print(f"⚠️ [Anker:{id_jogo}] Erro: {e}", flush=True)
@@ -231,7 +284,6 @@ def extrair_ankergames_imagens(id_jogo, nome_jogo="", headless=False, proxy_cfg=
 
 
 def extrair_gamepcfull_imagens(id_jogo, nome_jogo="", url_origem="", headless=False, proxy_cfg=None):
-    """Retorna (foto_capa, lista_screenshots) do GamePCFull."""
     slug_id = re.sub(r"[^a-z0-9-]+", "-", (id_jogo or "").strip().lower()).strip("-")
     urls_tentativa = []
     if url_origem and "gamepcfull.com" in url_origem.lower():
@@ -271,9 +323,14 @@ def extrair_gamepcfull_imagens(id_jogo, nome_jogo="", url_origem="", headless=Fa
                 page.goto(url_t, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
 
-                tit = (page.title() or "").lower()
+                tit = page.title() or ""
+                h1 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
                 corpo = (page.inner_text("body") or "").lower()
-                if "page not found" in corpo or ("404" in tit and "not found" in corpo):
+                if "page not found" in corpo or ("404" in tit.lower() and "not found" in corpo):
+                    continue
+
+                if not pagina_corresponde_ao_jogo(tit, h1, page.url, id_jogo, nome_jogo):
+                    dbg(f"[GamePCFull:{id_jogo}] Página '{tit}' não corresponde ao jogo, ignorando.")
                     continue
 
                 foto, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="gamepcfull")
@@ -288,16 +345,24 @@ def extrair_gamepcfull_imagens(id_jogo, nome_jogo="", url_origem="", headless=Fa
                 page.goto(url_busca, wait_until="domcontentloaded", timeout=60000)
                 aguardar_bloqueio_se_houver(page)
 
-                link_post = page.locator("article a[href*='gamepcfull.com/'], h2 a[href*='gamepcfull.com/']").first
-                if link_post.count() > 0:
-                    href_post = link_post.get_attribute("href") or ""
-                    if href_post and "gamepcfull.com" in href_post.lower():
-                        dbg(f"[GamePCFull:{id_jogo}] Abrindo {href_post}")
+                links_post = page.locator("article a[href*='gamepcfull.com/'], h2 a[href*='gamepcfull.com/']")
+                total_p = min(links_post.count(), 8)
+                for idx in range(total_p):
+                    el = links_post.nth(idx)
+                    href_post = el.get_attribute("href") or ""
+                    txt_el = el.inner_text() or ""
+                    if href_post and "gamepcfull.com" in href_post.lower() and pagina_corresponde_ao_jogo(
+                        txt_el, txt_el, href_post, id_jogo, nome_jogo
+                    ):
+                        dbg(f"[GamePCFull:{id_jogo}] Abrindo match {href_post}")
                         page.goto(href_post, wait_until="domcontentloaded", timeout=60000)
                         aguardar_bloqueio_se_houver(page)
-                        foto, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="gamepcfull")
-                        if foto or screens:
-                            return foto, screens
+                        tit2 = page.title() or ""
+                        h1_2 = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
+                        if pagina_corresponde_ao_jogo(tit2, h1_2, page.url, id_jogo, nome_jogo):
+                            foto, screens = _coletar_imagens_dom(page, GAMEPCFULL_BASE_URL, modo_fonte="gamepcfull")
+                            if foto or screens:
+                                return foto, screens
 
         except Exception as e:
             print(f"⚠️ [GamePCFull:{id_jogo}] Erro: {e}", flush=True)
@@ -314,7 +379,13 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
         """() => {
             const imgs = Array.from(document.querySelectorAll('img')).map(img => {
                 const rect = img.getBoundingClientRect();
-                const src = img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || '';
+                const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+                let bestSrcset = '';
+                if (srcset) {
+                    const parts = srcset.split(',').map(s => s.trim().split(' ')[0]).filter(Boolean);
+                    if (parts.length) bestSrcset = parts[parts.length - 1];
+                }
+                const src = bestSrcset || img.getAttribute('data-lazy-src') || img.getAttribute('data-src') || img.getAttribute('src') || '';
                 const alt = (img.getAttribute('alt') || '').toLowerCase();
                 const cls = (img.className || '').toString().toLowerCase();
                 const parentEl = img.closest('section, div, article, figure');
@@ -353,7 +424,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             continue
         w = int(item.get("w") or 0)
         h = int(item.get("h") or 0)
-        if (w and w < 150) and (h and h < 120):
+        if (w and w < 120) and (h and h < 90):
             continue
         vistas.add(u)
         candidatas.append(
@@ -372,7 +443,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
         reverse=True,
     )
 
-    screenshots = [c["url"] for c in ordenadas if (c["w"] >= 280 and c["h"] >= 140) or c["inGallery"]]
+    screenshots = [c["url"] for c in ordenadas if (c["w"] >= 200 and c["h"] >= 100) or c["inGallery"] or (c["w"] == 0 and c["h"] == 0)]
     if not screenshots:
         screenshots = [c["url"] for c in ordenadas]
 
@@ -386,7 +457,7 @@ def _coletar_imagens_dom(page, base_url, modo_fonte="anker"):
             foto = ordenadas[0]["url"]
     else:
         for c in ordenadas:
-            if c["w"] >= 300 and c["h"] >= 160:
+            if c["w"] >= 220 and c["h"] >= 120:
                 foto = c["url"]
                 break
         if not foto and candidatas:
@@ -457,7 +528,7 @@ def atualizar_imagens_no_firebase(id_jogo, dados_jogo, resultado_img):
     screens_novas = [s.strip() for s in (resultado_img.get("screenshots") or []) if (s or "").strip()]
 
     if not foto_nova and not screens_novas:
-        print(f"⚠️ [{id_jogo}] Nenhuma foto ou screenshot encontrada em nenhum dos sites.", flush=True)
+        print(f"⚠️ [{id_jogo}] Nenhuma foto ou screenshot encontrada nos sites correspondentes.", flush=True)
         return False
 
     foto_atual = (dados_jogo.get("foto") or "").strip()
