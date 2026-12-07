@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import random
+import shutil
 from urllib.parse import urlparse
 import firebase_admin
 from firebase_admin import credentials, db
@@ -22,6 +23,12 @@ FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
 HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
+
+# Teste sem proxy: desativa/oculta o uso de proxy por padrao durante o teste
+USAR_PROXY_TESTE = False
+SEM_PROXY = (not USAR_PROXY_TESTE) or (
+    os.environ.get("SEM_PROXY", "1").strip().lower() in ("1", "true", "yes")
+)
 
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
@@ -57,6 +64,7 @@ HOSTS_CONHECIDOS = (
     "datanodes",
     "vking",
     "viking",
+    "vikingfile",
     "akira",
     "akirabox",
     "filek",
@@ -72,6 +80,8 @@ HOSTS_CONHECIDOS = (
     "uploadhaven",
     "bowfile",
     "hexupload",
+    "torrent",
+    "magnet",
 )
 
 MAPA_ALIASES_HOST = {
@@ -79,6 +89,7 @@ MAPA_ALIASES_HOST = {
     "datanode": ("datanodes.to", "datanode", "datanodes"),
     "datanodes": ("datanodes.to", "datanode", "datanodes"),
     "viking": ("vikingfile.com", "viking", "vking"),
+    "vikingfile": ("vikingfile.com", "viking", "vking"),
     "vking": ("vikingfile.com", "viking", "vking"),
     "akira": ("akirabox.com", "akirabox", "akira"),
     "akirabox": ("akirabox.com", "akirabox", "akira"),
@@ -90,6 +101,12 @@ MAPA_ALIASES_HOST = {
     "mediafire": ("mediafire.com", "mediafire"),
     "modsfire": ("modsfire.com", "modsfire"),
     "uploadhaven": ("uploadhaven.com", "uploadhaven"),
+    "mega": ("mega.nz", "mega.io", "mega"),
+    "qiwi": ("qiwi.gg", "qiwi"),
+    "ranoz": ("ranoz.gg", "ranoz"),
+    "bowfile": ("bowfile.com", "bowfile"),
+    "hexupload": ("hexupload.net", "hexupload"),
+    "torrent": ("torrent", ".torrent", "magnet:"),
 }
 
 HOOK_JANELA_JS = """() => {
@@ -97,7 +114,7 @@ HOOK_JANELA_JS = """() => {
     const pushVal = (v) => {
         if (!v) return;
         const s = String(v).trim();
-        if (s.startsWith('http') && !window.__STEAMGG_CAPTURED__.includes(s)) {
+        if ((s.startsWith('http') || s.startsWith('magnet:')) && !window.__STEAMGG_CAPTURED__.includes(s)) {
             window.__STEAMGG_CAPTURED__.push(s);
         }
     };
@@ -132,6 +149,23 @@ HOOK_JANELA_JS = """() => {
 def dbg(msg):
     if DEBUG_MODE:
         print(f"   [DEBUG] {msg}", flush=True)
+
+
+def tem_display_ou_xvfb():
+    if os.name == "nt":
+        return True
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return shutil.which("xvfb-run") is not None
+
+
+def resolver_headless(headless_solicitado, forcar_headed=False):
+    if forcar_headed:
+        return False
+    if not headless_solicitado and not tem_display_ou_xvfb():
+        dbg("Sem DISPLAY/Xvfb detectado no ambiente; usando headless=True para evitar falha do Chromium.")
+        return True
+    return bool(headless_solicitado)
 
 
 def parsear_proxy_unico(valor_bruto):
@@ -169,6 +203,9 @@ def parsear_proxy_unico(valor_bruto):
 
 
 def listar_proxies():
+    if SEM_PROXY:
+        dbg("Modo teste sem proxy ativo (proxy oculto/desabilitado).")
+        return []
     raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
     configs = []
     if raw_env:
@@ -315,7 +352,7 @@ def e_link_opcao_valido(url, nome_opcao=""):
     if any(h in low for h in HOSTS_CONHECIDOS):
         return True
 
-    return u.startswith(("http://", "https://"))
+    return u.startswith(("http://", "https://", "magnet:"))
 
 
 def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
@@ -325,7 +362,7 @@ def fechar_abas_anuncio(context, paginas_seguras, perfil="desktop"):
             u = (p.url or "").strip()
             low = u.lower()
             if not low or ("steamgg.net" not in low and low != "about:blank"):
-                if u.startswith("http") and not url_invalida_ou_anuncio(u):
+                if u.startswith(("http", "magnet:")) and not url_invalida_ou_anuncio(u):
                     fechadas.append(u)
                 try:
                     p.close()
@@ -439,17 +476,10 @@ def buscar_links_no_html_para_opcao(page, nome_opcao, links_ja_usados=None):
     if not html:
         return ""
 
-    candidatos = re.findall(r"https?://[^\s\"'<>\\]+", html)
+    candidatos = re.findall(r"(?:https?://|magnet:\?xt=urn:btih:)[^\s\"'<>\\]+", html)
     for raw_url in candidatos:
         limpo = raw_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
         if limpo not in usados and e_link_opcao_valido(limpo, nome_opcao):
-            chave = normalizar_chave_opcao(nome_opcao)
-            if chave not in MAPA_ALIASES_HOST:
-                if any(
-                    h in limpo.lower()
-                    for h in ("gofile.io", "datanodes.to", "vikingfile.com", "akirabox.com")
-                ):
-                    continue
             return limpo
     return ""
 
@@ -469,13 +499,15 @@ def descobrir_opcoes_download(page):
             txt_limpo = re.sub(r"\s+", " ", txt_raw).strip()
             href = (el.get_attribute("href") or "").strip()
 
-            if not txt_limpo or len(txt_limpo) > 35:
+            if not txt_limpo or len(txt_limpo) > 45:
                 continue
 
             low_txt = txt_limpo.lower()
             low_href = href.lower()
 
-            eh_host = any(h in low_txt or h in low_href for h in HOSTS_CONHECIDOS)
+            eh_host = any(h in low_txt or h in low_href for h in HOSTS_CONHECIDOS) or bool(
+                re.search(r"\b(mirror|direct|server|part|download\s*\d+)\b", low_txt)
+            )
             eh_ruido = low_txt in (
                 "download",
                 "free download",
@@ -486,6 +518,8 @@ def descobrir_opcoes_download(page):
                 "steam store",
                 "support",
                 "dmca",
+                "how to download",
+                "installation guide",
             )
             if eh_host and not eh_ruido:
                 chave = normalizar_chave_opcao(txt_limpo)
@@ -533,7 +567,7 @@ def capturar_opcao_com_tentativas(
     usados = links_ja_usados or set()
 
     href_ini = (opcao.get("href_inicial") or "").strip()
-    if href_ini.startswith("http") and href_ini not in usados and e_link_opcao_valido(href_ini, nome_op):
+    if href_ini.startswith(("http", "magnet:")) and href_ini not in usados and e_link_opcao_valido(href_ini, nome_op):
         dbg(f"[{perfil}] Opção '{nome_op}' já possui href direto: {href_ini}")
         return href_ini
 
@@ -612,7 +646,7 @@ def capturar_opcao_com_tentativas(
                     }"""
                 ) or []
                 for av in attrs:
-                    for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
+                    for sub in re.findall(r"(?:https?://|magnet:\?xt=urn:btih:)[^\s\"'<>\\]+", str(av)):
                         if sub not in usados and e_link_opcao_valido(sub, nome_op):
                             urls_vistas.append(sub)
             except Exception:
@@ -657,7 +691,7 @@ def capturar_opcao_com_tentativas(
     return ""
 
 
-def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
+def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None, forcar_headed=False):
     id_jogo = gerar_id_jogo(url_alvo)
     dados = {
         "id": id_jogo,
@@ -669,9 +703,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         "links": {},
     }
 
+    headless_efetivo = resolver_headless(headless, forcar_headed=forcar_headed)
+
     with sync_playwright() as p:
         launch_kwargs = {
-            "headless": headless,
+            "headless": headless_efetivo,
             "args": [
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
@@ -679,11 +715,13 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 "--window-size=1366,768",
             ],
         }
-        if proxy_cfg:
+        if proxy_cfg and not SEM_PROXY:
             launch_kwargs["proxy"] = proxy_cfg
             dbg(f"[{perfil}] Proxy ativo: {proxy_cfg.get('server')} (auth={bool(proxy_cfg.get('username'))})")
+        else:
+            dbg(f"[{perfil}] Rodando sem proxy.")
 
-        dbg(f"[{perfil}] Iniciando navegador (headless={headless})...")
+        dbg(f"[{perfil}] Iniciando navegador (headless={headless_efetivo})...")
         browser = p.chromium.launch(**launch_kwargs)
         context = criar_contexto_steamgg(browser, perfil=perfil, url_referencia=url_alvo)
         page = context.new_page()
@@ -746,12 +784,24 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
     return dados
 
 
-def extrair_dados_steamgg(url_alvo, headless=False, perfis=("desktop", "mobile")):
+def extrair_dados_steamgg(url_alvo, headless=False, perfis=("desktop", "mobile"), forcar_headed=False):
     ultimo_resultado = None
-    proxies_tentar = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
+    proxies_tentar = [] if SEM_PROXY else (PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None])
+    if not proxies_tentar:
+        for perfil in perfis:
+            res = extrair_com_perfil(
+                url_alvo, perfil=perfil, headless=headless, proxy_cfg=None, forcar_headed=forcar_headed
+            )
+            ultimo_resultado = res
+            if res.get("links"):
+                return res
+        return ultimo_resultado
+
     for proxy_cfg in proxies_tentar:
         for perfil in perfis:
-            res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
+            res = extrair_com_perfil(
+                url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg, forcar_headed=forcar_headed
+            )
             ultimo_resultado = res
             if res.get("links"):
                 return res
@@ -934,14 +984,20 @@ if __name__ == "__main__":
         FORCE_UPDATE = True
 
     headless_exec = HEADLESS_MODE
-    if "--headed" in flags or "--local" in flags:
+    forcar_headed_exec = False
+    if "--local" in flags:
+        headless_exec = False
+        forcar_headed_exec = True
+    elif "--headed" in flags:
         headless_exec = False
     elif "--headless" in flags:
         headless_exec = True
 
     if pos and pos[0].startswith("http"):
         u = pos[0].strip()
-        res = extrair_dados_steamgg(u, headless=headless_exec, perfis=perfis_exec)
+        res = extrair_dados_steamgg(
+            u, headless=headless_exec, perfis=perfis_exec, forcar_headed=forcar_headed_exec
+        )
         if salvar_firebase(res, modo=modo_exec):
             registrar_na_lista(u)
     elif modo_exec == "atualizar":
@@ -949,7 +1005,9 @@ if __name__ == "__main__":
         if not urls:
             print("⚠️ Nenhuma URL encontrada para atualizar.", flush=True)
         for u in urls:
-            res = extrair_dados_steamgg(u, headless=headless_exec, perfis=perfis_exec)
+            res = extrair_dados_steamgg(
+                u, headless=headless_exec, perfis=perfis_exec, forcar_headed=forcar_headed_exec
+            )
             salvar_firebase(res, modo="atualizar")
     elif os.path.exists(ARQUIVO_JOGOS):
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
@@ -957,7 +1015,9 @@ if __name__ == "__main__":
         if not urls:
             print(f"⚠️ Nenhum link em '{ARQUIVO_JOGOS}'.", flush=True)
         for u in urls:
-            res = extrair_dados_steamgg(u, headless=headless_exec, perfis=perfis_exec)
+            res = extrair_dados_steamgg(
+                u, headless=headless_exec, perfis=perfis_exec, forcar_headed=forcar_headed_exec
+            )
             salvar_firebase(res, modo="novo")
     else:
         print(
