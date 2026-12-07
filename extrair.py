@@ -70,6 +70,7 @@ SERVIDORES_CONHECIDOS = (
     "gofile",
     "pixeldrain",
     "buzzheavier",
+    "bzzhr",
     "megadb",
     "akirabox",
     "akira",
@@ -81,6 +82,13 @@ SERVIDORES_CONHECIDOS = (
     "bowfile",
     "hexupload",
 )
+
+MAPA_ALIASES_SERVIDOR = {
+    "bzzhr": "buzzheavier",
+    "datanode": "datanodes",
+    "viking": "vikingfile",
+    "akira": "akirabox",
+}
 
 
 def tem_display_ativo():
@@ -310,16 +318,22 @@ def normalizar_chave_servidor(nome_srv, url=""):
     chave = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
     if chave in ("filek", "filekeeper"):
         return ""
+    chave = MAPA_ALIASES_SERVIDOR.get(chave, chave)
     return chave or "mirror"
 
 
 def fechar_abas_anuncio(context, paginas_seguras):
+    capturadas = []
     for p in list(context.pages):
         if p not in paginas_seguras:
+            u = (p.url or "").strip()
+            if u and not url_parece_anuncio_ou_invalida(u):
+                capturadas.append(u)
             try:
                 p.close()
             except Exception:
                 pass
+    return capturadas
 
 
 def pagina_em_desafio_cloudflare(page):
@@ -379,7 +393,24 @@ def tentar_ler_clipboard(aba):
     return ""
 
 
-def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
+def _registrar_link(links_extraidos, urls_ja_coletadas, nome_srv, url):
+    u = (url or "").strip()
+    if not u or u in urls_ja_coletadas or url_parece_anuncio_ou_invalida(u):
+        return
+    chave = normalizar_chave_servidor(nome_srv, u)
+    if not chave:
+        return
+    urls_ja_coletadas.add(u)
+    if chave not in links_extraidos:
+        links_extraidos[chave] = u
+    else:
+        idx = 2
+        while f"{chave}_{idx}" in links_extraidos:
+            idx += 1
+        links_extraidos[f"{chave}_{idx}"] = u
+
+
+def extrair_links_e_mirrors_pagina(context, page, paginas_seguras, url_base=""):
     links_extraidos = {}
     urls_ja_coletadas = set()
 
@@ -390,7 +421,7 @@ def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
                 const pushUrl = (u, label) => {
                     if (!u) return;
                     const s = String(u).trim();
-                    if (s.startsWith('http') || s.startsWith('magnet:')) {
+                    if (s.startsWith('http') || s.startsWith('magnet:') || s.startsWith('/')) {
                         out.push({ url: s, label: (label || '').trim() });
                     }
                 };
@@ -398,7 +429,7 @@ def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
                     const txt = (a.innerText || a.textContent || a.getAttribute('title') || a.getAttribute('aria-label') || '').trim();
                     pushUrl(a.getAttribute('href'), txt);
                 }
-                for (const b of document.querySelectorAll('button, [role="button"]')) {
+                for (const b of document.querySelectorAll('button, [role="button"], a, div')) {
                     const txt = (b.innerText || b.textContent || b.getAttribute('title') || b.getAttribute('aria-label') || '').trim();
                     for (const attr of ['data-href', 'data-url', 'data-link']) {
                         if (b.hasAttribute(attr)) pushUrl(b.getAttribute(attr), txt);
@@ -411,62 +442,118 @@ def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
         candidatos_dom = []
 
     for item in candidatos_dom:
-        u = (item.get("url") or "").strip()
+        raw_u = (item.get("url") or "").strip()
+        u = urljoin(url_base, raw_u) if raw_u.startswith("/") and url_base else raw_u
         lbl = (item.get("label") or "").strip()
-        if not u or u in urls_ja_coletadas or url_parece_anuncio_ou_invalida(u):
+        if not u or url_parece_anuncio_ou_invalida(u):
             continue
         low_u = u.lower()
         low_l = lbl.lower()
         if any(srv in low_u or srv in low_l for srv in SERVIDORES_CONHECIDOS) or u.startswith("magnet:"):
-            chave = normalizar_chave_servidor(lbl, u)
-            if not chave:
-                continue
-            urls_ja_coletadas.add(u)
-            if chave not in links_extraidos:
-                links_extraidos[chave] = u
-            else:
-                idx = 2
-                while f"{chave}_{idx}" in links_extraidos:
-                    idx += 1
-                links_extraidos[f"{chave}_{idx}"] = u
+            _registrar_link(links_extraidos, urls_ja_coletadas, lbl, u)
 
+    # Localiza blocos com nome de servidor + botao DOWNLOAD HERE proximo
     padrao_srvs = "|".join(re.escape(s) for s in SERVIDORES_CONHECIDOS)
-    botoes_srv = page.evaluate(
+    blocos_dl = page.evaluate(
         f"""() => {{
-            const out = [];
-            const els = Array.from(document.querySelectorAll('a, button, [role="button"], [role="tab"]'));
-            const rx = new RegExp('({padrao_srvs})', 'i');
-            for (const el of els) {{
-                const txt = (el.innerText || el.textContent || el.getAttribute('title') || '').trim();
-                const href = (el.getAttribute('href') || '').trim();
-                if ((txt && txt.length <= 45 && rx.test(txt)) || rx.test(href)) {{
-                    const limpo = txt || href;
-                    if (!out.includes(limpo)) out.push(limpo);
+            const rx = new RegExp('\\\\b({padrao_srvs})\\\\b', 'i');
+            const btns = Array.from(document.querySelectorAll('a, button, [role="button"]')).filter(el => {{
+                const r = el.getBoundingClientRect();
+                const t = (el.innerText || el.textContent || '').trim();
+                return r.width > 0 && r.height > 0 && /download\\s*here|^download$/i.test(t);
+            }});
+
+            return btns.map((btn, idx) => {{
+                const bRect = btn.getBoundingClientRect();
+                let srvNome = '';
+                let cur = btn.parentElement;
+                for (let depth = 0; depth < 5 && cur; depth++) {{
+                    const prevs = [];
+                    let sib = cur.previousElementSibling;
+                    for (let s = 0; s < 3 && sib; s++) {{
+                        prevs.push((sib.innerText || sib.textContent || '').trim());
+                        sib = sib.previousElementSibling;
+                    }}
+                    const candText = [...prevs, (cur.innerText || cur.textContent || '').trim()].join(' ');
+                    const m = candText.match(rx);
+                    if (m) {{
+                        srvNome = m[1];
+                        break;
+                    }}
+                    cur = cur.parentElement;
                 }}
-            }}
-            return out;
+
+                if (!srvNome) {{
+                    const headingCands = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, div, span, strong'));
+                    let bestDist = Infinity;
+                    for (const h of headingCands) {{
+                        if (h.children.length > 2) continue;
+                        const t = (h.innerText || h.textContent || '').trim();
+                        if (!t || t.length > 35) continue;
+                        const m = t.match(rx);
+                        if (!m) continue;
+                        const hRect = h.getBoundingClientRect();
+                        if (hRect.bottom <= bRect.top + 10) {{
+                            const dist = Math.abs(bRect.top - hRect.bottom) + Math.abs(bRect.left - hRect.left) * 0.5;
+                            if (dist < bestDist && dist < 450) {{
+                                bestDist = dist;
+                                srvNome = m[1];
+                            }}
+                        }}
+                    }}
+                }}
+
+                const href = btn.tagName === 'A' ? (btn.getAttribute('href') || '').trim() : '';
+                const dataUrl = (btn.getAttribute('data-href') || btn.getAttribute('data-url') || btn.getAttribute('data-link') || '').trim();
+                return {{
+                    index: idx,
+                    servidor: srvNome || ('mirror_' + (idx + 1)),
+                    href: href || dataUrl
+                }};
+            }});
         }}"""
     ) or []
 
-    for srv in botoes_srv[:15]:
+    for bloco in blocos_dl[:20]:
+        srv_nome = (bloco.get("servidor") or "").strip()
+        href_raw = (bloco.get("href") or "").strip()
+        href_full = urljoin(url_base, href_raw) if href_raw.startswith("/") and url_base else href_raw
+
+        if href_full and not url_parece_anuncio_ou_invalida(href_full):
+            _registrar_link(links_extraidos, urls_ja_coletadas, srv_nome, href_full)
+            continue
+
         try:
+            url_antes = page.url or ""
             limpar_clipboard(page)
-            loc = page.locator(f"a:has-text('{srv}'), button:has-text('{srv}')").first
-            if loc.count() > 0:
-                loc.scroll_into_view_if_needed(timeout=2500)
-                loc.click(timeout=3500)
-                page.wait_for_timeout(800)
-                fechar_abas_anuncio(context, paginas_seguras)
+            btns_loc = page.locator("a, button, [role='button']").filter(
+                has_text=re.compile(r"^(?:download\s*here|download)$", re.IGNORECASE)
+            )
+            idx = bloco.get("index", 0)
+            if idx < btns_loc.count():
+                alvo = btns_loc.nth(idx)
+                alvo.scroll_into_view_if_needed(timeout=3000)
+                alvo.click(timeout=4000)
+                page.wait_for_timeout(1200)
+
+                abas_urls = fechar_abas_anuncio(context, paginas_seguras)
+                for u_aba in abas_urls:
+                    _registrar_link(links_extraidos, urls_ja_coletadas, srv_nome, u_aba)
+
+                url_depois = (page.url or "").strip()
+                if url_depois and url_depois != url_antes and not url_parece_anuncio_ou_invalida(url_depois):
+                    _registrar_link(links_extraidos, urls_ja_coletadas, srv_nome, url_depois)
+                    try:
+                        page.goto(url_antes, wait_until="domcontentloaded", timeout=35000)
+                        page.wait_for_timeout(1200)
+                    except Exception:
+                        pass
 
                 clip_url = tentar_ler_clipboard(page)
-                if clip_url and clip_url not in urls_ja_coletadas:
-                    chave = normalizar_chave_servidor(srv, clip_url)
-                    if chave:
-                        urls_ja_coletadas.add(clip_url)
-                        if chave not in links_extraidos:
-                            links_extraidos[chave] = clip_url
+                if clip_url:
+                    _registrar_link(links_extraidos, urls_ja_coletadas, srv_nome, clip_url)
         except Exception:
-            pass
+            fechar_abas_anuncio(context, paginas_seguras)
 
     return links_extraidos
 
@@ -548,9 +635,9 @@ def extrair_dados_steamrip(url_alvo, headless=False, forcar_headed=False):
                 texto_corpo = page.evaluate(
                     """() => {
                         const linhas = [];
-                        document.querySelectorAll('tr, dl, .flex, .grid, li').forEach(el => {
+                        document.querySelectorAll('tr, dl, .flex, .grid, li, p').forEach(el => {
                             const txt = (el.innerText || '').trim();
-                            if (txt && txt.length < 220 && /size|version|source|build/i.test(txt)) {
+                            if (txt && txt.length < 220 && /size|version|source|build|released/i.test(txt)) {
                                 linhas.push(txt.replace(/\\s*\\n+\\s*/g, ' : '));
                             }
                         });
@@ -597,19 +684,9 @@ def extrair_dados_steamrip(url_alvo, headless=False, forcar_headed=False):
             if foto_url and not url_parece_anuncio_ou_invalida(foto_url):
                 resultado["foto"] = urljoin(url_alvo, foto_url)
 
-            btn_dl_jogo = page.locator(
-                "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
-            ).first
-            if btn_dl_jogo.count() > 0:
-                try:
-                    btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
-                    btn_dl_jogo.click(timeout=5000)
-                    page.wait_for_timeout(2000)
-                    fechar_abas_anuncio(context, paginas_seguras)
-                except Exception:
-                    pass
-
-            resultado["links"] = extrair_links_e_mirrors_pagina(context, page, paginas_seguras)
+            resultado["links"] = extrair_links_e_mirrors_pagina(
+                context, page, paginas_seguras, url_base=page.url or url_alvo
+            )
 
         except Exception as e:
             print(f"❌ Erro ao extrair '{url_alvo}': {e}")
