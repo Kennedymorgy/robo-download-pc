@@ -23,6 +23,12 @@ FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true
 HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
 
+# Teste sem proxy: desativa o uso de proxy por padrao durante o teste
+USAR_PROXY_TESTE = False
+SEM_PROXY = (not USAR_PROXY_TESTE) or (
+    os.environ.get("SEM_PROXY", "1").strip().lower() in ("1", "true", "yes")
+)
+
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
@@ -112,7 +118,6 @@ def desembrulhar_url(url):
         except Exception:
             pass
 
-    # Remove lixo de rel/params colados no final após decodificação
     bruta = re.split(r"(?:&|\?)r=(?:noopener|noreferrer|nofollow)", bruta, maxsplit=1, flags=re.I)[0].strip()
     return bruta
 
@@ -146,6 +151,9 @@ def parsear_proxy_unico(valor_bruto):
 
 
 def listar_proxies():
+    if SEM_PROXY:
+        dbg("Modo teste sem proxy ativo (proxy oculto/desabilitado).")
+        return []
     raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
     configs = []
     if raw_env:
@@ -506,9 +514,11 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 "--window-size=1366,768",
             ],
         }
-        if proxy_cfg:
+        if proxy_cfg and not SEM_PROXY:
             launch_kwargs["proxy"] = proxy_cfg
             dbg(f"[{perfil}] Proxy ativo: {proxy_cfg.get('server')} (auth={bool(proxy_cfg.get('username'))})")
+        else:
+            dbg(f"[{perfil}] Rodando sem proxy.")
 
         dbg(f"[{perfil}] Iniciando navegador (headless={headless})...")
         browser = p.chromium.launch(**launch_kwargs)
@@ -547,7 +557,15 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
 
 def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobile")):
     ultimo = None
-    proxies = PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None]
+    proxies = [] if SEM_PROXY else (PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None])
+    if not proxies:
+        for perfil in perfis:
+            res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=None)
+            ultimo = res
+            if res.get("links"):
+                return res
+        return ultimo
+
     for proxy_cfg in proxies:
         for perfil in perfis:
             res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
