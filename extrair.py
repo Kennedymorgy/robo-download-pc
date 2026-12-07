@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import shutil
 from urllib.parse import urlparse, urljoin
 import firebase_admin
 from firebase_admin import credentials, db
@@ -19,12 +20,23 @@ FIREBASE_DB_URL = (
 ).rstrip("/")
 FIREBASE_CREDENTIALS_JSON = os.environ.get("FIREBASE_CREDENTIALS_JSON")
 FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true", "yes")
+HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
+
+# Teste sem proxy: desativa/oculta o uso de proxy por padrao durante o teste
+USAR_PROXY_TESTE = False
+SEM_PROXY = (not USAR_PROXY_TESTE) or (
+    os.environ.get("SEM_PROXY", "1").strip().lower() in ("1", "true", "yes")
+)
+
 PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "rexagames.com",
     "zeilink.net",
+    "filekeeper.net",
+    "filekeeper",
+    "filek",
     "realintelligence360.com",
     "cloudflare.com",
     "challenges.cloudflare.com",
@@ -45,6 +57,93 @@ DOMINIOS_IGNORADOS = (
     "cdn-cgi",
     "javascript:",
 )
+
+SERVIDORES_CONHECIDOS = (
+    "filesyard",
+    "datanodes",
+    "datanode",
+    "fileditch",
+    "vikingfile",
+    "viking",
+    "datavaults",
+    "1fichier",
+    "gofile",
+    "pixeldrain",
+    "buzzheavier",
+    "megadb",
+    "akirabox",
+    "akira",
+    "mediafire",
+    "modsfire",
+    "uploadhaven",
+    "qiwi",
+    "ranoz",
+    "bowfile",
+    "hexupload",
+)
+
+
+def tem_display_ou_xvfb():
+    if os.name == "nt":
+        return True
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return shutil.which("xvfb-run") is not None
+
+
+def resolver_headless(headless_solicitado, forcar_headed=False):
+    if forcar_headed:
+        return False
+    if not headless_solicitado and not tem_display_ou_xvfb():
+        return True
+    return bool(headless_solicitado)
+
+
+def parsear_proxy_unico(valor_bruto):
+    bruto = (valor_bruto or "").strip()
+    if not bruto:
+        return None
+    if "://" in bruto:
+        parsed = urlparse(bruto)
+        host = parsed.hostname
+        port = parsed.port
+        scheme = parsed.scheme or "http"
+        if not host or not port:
+            return None
+        cfg = {"server": f"{scheme}://{host}:{port}"}
+        if parsed.username:
+            cfg["username"] = parsed.username
+        if parsed.password:
+            cfg["password"] = parsed.password
+        return cfg
+    partes = bruto.split(":")
+    if len(partes) == 4:
+        host, port, user, password = partes
+        return {
+            "server": f"http://{host.strip()}:{port.strip()}",
+            "username": user.strip(),
+            "password": password.strip(),
+        }
+    if len(partes) == 2:
+        host, port = partes
+        return {"server": f"http://{host.strip()}:{port.strip()}"}
+    return None
+
+
+def listar_proxies():
+    if SEM_PROXY:
+        return []
+    raw_env = (os.environ.get("PROXY_SERVER") or os.environ.get("PROXY_RAW") or "").strip()
+    configs = []
+    if raw_env:
+        for linha in re.split(r"[\r\n,]+", raw_env):
+            cfg = parsear_proxy_unico(linha.strip())
+            if cfg and cfg not in configs:
+                configs.append(cfg)
+    return configs
+
+
+PROXIES_DISPONIVEIS = listar_proxies()
 
 
 def obter_ref_firebase(id_jogo):
@@ -189,6 +288,8 @@ def normalizar_chave_servidor(nome_srv, url=""):
         except Exception:
             base = "mirror"
     chave = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
+    if chave in ("filek", "filekeeper"):
+        return ""
     return chave or "mirror"
 
 
@@ -332,23 +433,25 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
         except Exception:
             pass
 
+        padrao_srvs = "|".join(re.escape(s) for s in SERVIDORES_CONHECIDOS)
         nomes_servidores = aba.evaluate(
-            """() => {
+            f"""() => {{
                 const out = [];
                 const els = Array.from(document.querySelectorAll('button, [role="tab"], a, div, span'));
-                for (const el of els) {
+                const rx = new RegExp('^({padrao_srvs})(?:\\\\s*\\\\d+)?$', 'i');
+                for (const el of els) {{
                     const txt = (el.innerText || el.textContent || '').trim();
                     if (!txt || txt.length > 35) continue;
-                    const m = txt.match(/^(filesyard|datanodes|fileditch|vikingfile|datavaults|fileq|1fichier|gofile|pixeldrain|buzzheavier|megadb)(?:\\s*\\d+)?$/i);
-                    if (m) {
+                    const m = txt.match(rx);
+                    if (m) {{
                         const limpo = m[1].trim();
-                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {
+                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {{
                             out.push(limpo);
-                        }
-                    }
-                }
+                        }}
+                    }}
+                }}
                 return out;
-            }"""
+            }}"""
         ) or []
 
         if not nomes_servidores:
@@ -417,6 +520,8 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
             if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
                 urls_ja_coletadas.add(url_servidor)
                 chave_base = normalizar_chave_servidor(srv, url_servidor)
+                if not chave_base:
+                    continue
                 if chave_base not in links_extraidos:
                     links_extraidos[chave_base] = url_servidor
                 else:
@@ -437,7 +542,7 @@ def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
     return links_extraidos, meta_zeilink
 
 
-def extrair_dados_rexagames(url_alvo):
+def extrair_dados_rexagames(url_alvo, headless=False, forcar_headed=False):
     print(f"🔎 Extraindo RexaGames: {url_alvo}")
     id_jogo = gerar_id_jogo(url_alvo)
 
@@ -453,16 +558,24 @@ def extrair_dados_rexagames(url_alvo):
         "links": {},
     }
 
+    headless_efetivo = resolver_headless(headless, forcar_headed=forcar_headed)
+    proxies_tentar = [] if SEM_PROXY else (PROXIES_DISPONIVEIS if PROXIES_DISPONIVEIS else [None])
+    proxy_cfg = proxies_tentar[0] if proxies_tentar else None
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
+        launch_kwargs = {
+            "headless": headless_efetivo,
+            "args": [
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--window-size=1366,768",
             ],
-        )
+        }
+        if proxy_cfg and not SEM_PROXY:
+            launch_kwargs["proxy"] = proxy_cfg
+
+        browser = p.chromium.launch(**launch_kwargs)
 
         context = browser.new_context(
             user_agent=(
@@ -657,14 +770,17 @@ def salvar_jogo_firebase(dados_novos):
         if not isinstance(atual, dict):
             atual = {}
 
-        links_finais = dict(dados_novos.get("links") or {})
+        links_finais = {}
+        for k, v in (dados_novos.get("links") or {}).items():
+            chave = normalizar_chave_servidor(k, v or "")
+            if chave and not url_parece_anuncio_ou_invalida(v or ""):
+                links_finais[chave] = v
+
         if not links_finais and isinstance(atual.get("links"), dict) and atual.get("links"):
-            links_filtrados = {
-                k: v for k, v in atual.get("links").items()
-                if not url_parece_anuncio_ou_invalida(v or "")
-            }
-            if links_filtrados:
-                links_finais = links_filtrados
+            for k, v in atual.get("links").items():
+                chave = normalizar_chave_servidor(k, v or "")
+                if chave and not url_parece_anuncio_ou_invalida(v or ""):
+                    links_finais[chave] = v
 
         mudou_links = (atual.get("links") or {}) != links_finais
         mudou_versao = (atual.get("versao") or "") != (dados_novos.get("versao") or "")
@@ -751,34 +867,47 @@ def registrar_na_lista(url_alvo):
         print(f"📝 Adicionado ao {ARQUIVO_JOGOS}: {url_alvo}")
 
 
-def processar_url(url_alvo):
+def processar_url(url_alvo, headless=False, forcar_headed=False):
     url_limpa = (url_alvo or "").strip()
     if not url_limpa.startswith(("http://", "https://")):
         print(f"⚠️ URL inválida ignorada: {url_alvo}")
         return
 
     print("\n==================================================")
-    dados = extrair_dados_rexagames(url_limpa)
+    dados = extrair_dados_rexagames(url_limpa, headless=headless, forcar_headed=forcar_headed)
     ok = salvar_jogo_firebase(dados)
     if ok:
         registrar_na_lista(url_limpa)
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a not in ("--force", "--no-force")]
-    if "--force" in sys.argv[1:]:
+    raw = sys.argv[1:]
+    flags = {a for a in raw if a.startswith("--")}
+    args = [a for a in raw if not a.startswith("--")]
+
+    if "--force" in flags:
         FORCE_UPDATE = True
-    elif "--no-force" in sys.argv[1:]:
+    elif "--no-force" in flags:
         FORCE_UPDATE = False
 
+    headless_exec = HEADLESS_MODE
+    forcar_headed_exec = False
+    if "--local" in flags:
+        headless_exec = False
+        forcar_headed_exec = True
+    elif "--headed" in flags:
+        headless_exec = False
+    elif "--headless" in flags:
+        headless_exec = True
+
     if args and args[0].strip().startswith("http"):
-        processar_url(args[0].strip())
+        processar_url(args[0].strip(), headless=headless_exec, forcar_headed=forcar_headed_exec)
     elif os.path.exists(ARQUIVO_JOGOS):
         with open(ARQUIVO_JOGOS, "r", encoding="utf-8") as f:
             urls = [linha.strip() for linha in f if linha.strip() and not linha.strip().startswith("#")]
 
         print(f"🤖 Modo automático iniciado. {len(urls)} jogo(s) no {ARQUIVO_JOGOS}.")
         for u in urls:
-            processar_url(u)
+            processar_url(u, headless=headless_exec, forcar_headed=forcar_headed_exec)
     else:
         print(f"⚠️ Nenhum '{ARQUIVO_JOGOS}' encontrado e nenhuma URL manual passada.")
