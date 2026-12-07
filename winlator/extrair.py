@@ -35,6 +35,8 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 DOMINIOS_IGNORADOS = (
     "winlator.gitlab.io",
     "ardance.org",
+    "bzzhr.to",
+    "bzzhr",
     "filekeeper.net",
     "filekeeper",
     "filek",
@@ -258,8 +260,16 @@ def _secao_bate_alvo(titulo_secao, alvo):
     t = re.sub(r"\s+", " ", (titulo_secao or "").lower()).strip()
     if not t:
         return False
-    match_any = [re.sub(r"\s+", " ", x.lower().strip()) for x in (alvo.get("match_any") or []) if x.strip()]
-    exclude_any = [re.sub(r"\s+", " ", x.lower().strip()) for x in (alvo.get("exclude_any") or []) if x.strip()]
+    match_any = [
+        re.sub(r"\s+", " ", x.lower().strip())
+        for x in (alvo.get("match_any") or [])
+        if x.strip()
+    ]
+    exclude_any = [
+        re.sub(r"\s+", " ", x.lower().strip())
+        for x in (alvo.get("exclude_any") or [])
+        if x.strip()
+    ]
 
     if any(ex in t for ex in exclude_any):
         return False
@@ -354,7 +364,6 @@ def processar_alvo_winlator(context, page, paginas_seguras, alvo):
                     resultado["foto"] = urljoin(url_alvo, foto)
 
         secoes = extrair_secoes_pagina(page, page.url or url_alvo)
-        # Filtra SOMENTE secoes cujo titulo bata com a versao/tamanho do alvo
         secoes_filtradas = [s for s in secoes if _secao_bate_alvo(s.get("titulo"), alvo)]
 
         for sec in secoes_filtradas:
@@ -518,6 +527,13 @@ def salvar_jogo_firebase(dados_novos):
         return False
 
 
+def _normalizar_url_alvo(u):
+    s = (u or "").strip().rstrip("/").lower()
+    s = re.sub(r"^https?://", "", s)
+    s = s.replace("winlator.gitlab.io/game/g/", "winlator.gitlab.io/game/")
+    return s
+
+
 def carregar_alvos(url_manual=""):
     url_limpa = (url_manual or "").strip()
     alvos_base = []
@@ -528,7 +544,11 @@ def carregar_alvos(url_manual=""):
                 alvos_base = carregado
 
     if url_limpa.startswith(("http://", "https://")):
-        filtrados = [a for a in alvos_base if (a.get("url") or "").strip().rstrip("/") == url_limpa.rstrip("/")]
+        alvo_norm = _normalizar_url_alvo(url_limpa)
+        filtrados = [
+            a for a in alvos_base
+            if _normalizar_url_alvo(a.get("url") or "") == alvo_norm
+        ]
         if filtrados:
             return filtrados
         slug = slugify_id(urlparse(url_limpa).path.strip("/").split("/")[-1] or "winlator-item")
