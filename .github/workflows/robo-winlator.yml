@@ -1,0 +1,55 @@
+name: Robo Winlator
+
+on:
+  schedule:
+    - cron: "0 9,21 * * *"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "URL específica do jogo (opcional)"
+        required: false
+        default: ""
+      modo:
+        description: "Modo de execução"
+        type: choice
+        required: true
+        default: "automatico"
+        options:
+          - automatico
+          - atualizar
+
+permissions:
+  contents: write
+
+jobs:
+  extrair:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências e Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python -m pip install --upgrade pip
+          pip install firebase-admin playwright playwright-stealth
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Executar robô Winlator
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_CREDENTIALS_JSON: ${{ secrets.FIREBASE_CREDENTIALS_JSON }}
+          FORCE_UPDATE: ${{ inputs.modo == 'atualizar' && 'true' || 'false' }}
+        run: |
+          if [ -n "${{ inputs.url }}" ]; then
+            xvfb-run -a python winlator/extrair.py "${{ inputs.url }}"
+          else
+            xvfb-run -a python winlator/extrair.py
+          fi
