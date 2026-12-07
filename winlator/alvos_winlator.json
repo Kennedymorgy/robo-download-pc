@@ -1,0 +1,52 @@
+[
+  {
+    "id": "gta-5-lite-44gb-v13-2",
+    "url": "https://winlator.gitlab.io/game/g/gta-5-lite/",
+    "nome": "GTA 5 Lite",
+    "versao": "v13.2",
+    "tamanho": "44 GB",
+    "extra": "With Missions",
+    "match_any": ["44gb", "v13.2", "16/11/2025"],
+    "exclude_any": ["40gb", "23gb", "9 gb", "9gb", "2 gb", "2gb", "no mission"]
+  },
+  {
+    "id": "gta-5-lite-40gb-v12-5",
+    "url": "https://winlator.gitlab.io/game/g/gta-5-lite/",
+    "nome": "GTA 5 Lite",
+    "versao": "v12.5",
+    "tamanho": "40 GB",
+    "extra": "With Missions",
+    "match_any": ["40gb", "v12.5", "9/9/2025"],
+    "exclude_any": ["44gb", "23gb", "9 gb", "9gb", "2 gb", "2gb", "no mission"]
+  },
+  {
+    "id": "gta-5-lite-23gb",
+    "url": "https://winlator.gitlab.io/game/g/gta-5-lite/",
+    "nome": "GTA 5 Lite",
+    "versao": "",
+    "tamanho": "23 GB",
+    "extra": "Lite",
+    "match_any": ["23gb", "5 lite 23 gb", "lite 23gb"],
+    "exclude_any": ["44gb", "40gb", "9 gb", "9gb", "2 gb", "2gb", "superlite"]
+  },
+  {
+    "id": "gta-5-superlite-9gb",
+    "url": "https://winlator.gitlab.io/game/g/gta-5-lite/",
+    "nome": "GTA 5 SuperLite",
+    "versao": "",
+    "tamanho": "9 GB",
+    "extra": "No Mission",
+    "match_any": ["superlite 9 gb", "superlite 9gb", "9 gb no mission", "9gb"],
+    "exclude_any": ["44gb", "40gb", "23gb", "2 gb", "2gb"]
+  },
+  {
+    "id": "gta-5-superlite-2gb-v7",
+    "url": "https://winlator.gitlab.io/game/g/gta-5-lite/",
+    "nome": "GTA 5 SuperLite",
+    "versao": "v7",
+    "tamanho": "2 GB",
+    "extra": "No Mission",
+    "match_any": ["superlite v7 2gb", "v7 2gb", "2 gb no mission", "gta-5-lite-2gb", "2gb"],
+    "exclude_any": ["44gb", "40gb", "23gb", "9 gb", "9gb", "v6 7gb", "6 7gb"]
+  }
+]
