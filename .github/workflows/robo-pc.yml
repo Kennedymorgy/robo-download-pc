@@ -33,11 +33,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Instalar dependências
+      - name: Instalar dependências e Xvfb
         run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
           python -m pip install --upgrade pip
           pip install firebase-admin playwright playwright-stealth
           playwright install chromium
+          playwright install-deps chromium
 
       - name: Executar robô PC
         env:
@@ -46,9 +49,9 @@ jobs:
           FORCE_UPDATE: ${{ inputs.modo == 'atualizar' && 'true' || 'false' }}
         run: |
           if [ -n "${{ inputs.url }}" ]; then
-            python extrair.py "${{ inputs.url }}"
+            xvfb-run -a python extrair.py "${{ inputs.url }}"
           else
-            python extrair.py
+            xvfb-run -a python extrair.py
           fi
 
       - name: Salvar lista de jogos no repositório
