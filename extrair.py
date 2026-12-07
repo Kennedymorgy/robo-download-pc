@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import shutil
+import subprocess
 from urllib.parse import urlparse, urljoin
 import firebase_admin
 from firebase_admin import credentials, db
@@ -82,18 +83,38 @@ SERVIDORES_CONHECIDOS = (
 )
 
 
-def tem_display_ou_xvfb():
+def tem_display_ativo():
     if os.name == "nt":
         return True
-    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-        return True
-    return shutil.which("xvfb-run") is not None
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def caminho_xvfb_run():
+    if os.name == "nt":
+        return None
+    return shutil.which("xvfb-run")
+
+
+def garantir_xvfb_se_necessario(headless_solicitado):
+    """Se o modo for headed e nao houver DISPLAY, tenta relancar via xvfb-run."""
+    if headless_solicitado or tem_display_ativo():
+        return False
+    if os.environ.get("XVFB_RELAUNCHED") == "1":
+        return False
+    xvfb_bin = caminho_xvfb_run()
+    if xvfb_bin:
+        env = os.environ.copy()
+        env["XVFB_RELAUNCHED"] = "1"
+        cmd = [xvfb_bin, "-a", sys.executable, os.path.abspath(__file__), *sys.argv[1:]]
+        proc = subprocess.run(cmd, env=env)
+        sys.exit(proc.returncode)
+    return False
 
 
 def resolver_headless(headless_solicitado, forcar_headed=False):
-    if forcar_headed:
+    if forcar_headed and tem_display_ativo():
         return False
-    if not headless_solicitado and not tem_display_ou_xvfb():
+    if not headless_solicitado and not tem_display_ativo():
         return True
     return bool(headless_solicitado)
 
@@ -356,41 +377,6 @@ def tentar_ler_clipboard(aba):
     except Exception:
         pass
     return ""
-
-
-def localizar_e_clicar_copiar(aba):
-    seletores = [
-        "button[title*='copy' i]",
-        "button[aria-label*='copy' i]",
-        "button[title*='copiar' i]",
-        "button[aria-label*='copiar' i]",
-        "button:has-text('Copy')",
-        "button:has-text('Copiar')",
-    ]
-    for sel in seletores:
-        loc = aba.locator(sel).first
-        if loc.count() > 0:
-            loc.scroll_into_view_if_needed(timeout=2500)
-            loc.click(timeout=3500)
-            return True
-
-    dl_ref = aba.locator(
-        "a:has-text('Descarregar'), button:has-text('Descarregar'), a:has-text('Download'), button:has-text('Download')"
-    ).last
-    if dl_ref.count() > 0:
-        btn_vizinho = dl_ref.locator("xpath=preceding-sibling::button[1]").first
-        if btn_vizinho.count() > 0:
-            btn_vizinho.scroll_into_view_if_needed(timeout=2500)
-            btn_vizinho.click(timeout=3500)
-            return True
-
-        btn_pai = dl_ref.locator("xpath=../button[1]").first
-        if btn_pai.count() > 0:
-            btn_pai.scroll_into_view_if_needed(timeout=2500)
-            btn_pai.click(timeout=3500)
-            return True
-
-    return False
 
 
 def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
@@ -772,6 +758,8 @@ if __name__ == "__main__":
         headless_exec = False
     elif "--headless" in flags:
         headless_exec = True
+
+    garantir_xvfb_se_necessario(headless_exec)
 
     if args and args[0].strip().startswith("http"):
         processar_url(args[0].strip(), headless=headless_exec, forcar_headed=forcar_headed_exec)
