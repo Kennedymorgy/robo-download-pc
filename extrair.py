@@ -32,8 +32,7 @@ PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
-    "rexagames.com",
-    "zeilink.net",
+    "steamrip.com",
     "filekeeper.net",
     "filekeeper",
     "filek",
@@ -160,19 +159,19 @@ def obter_ref_firebase(id_jogo):
 
 def gerar_id_jogo(url_origem):
     path = urlparse(url_origem).path.strip("/")
-    partes = [p for p in path.split("/") if p and p.lower() != "games"]
-    slug = partes[-1] if partes else "jogo-rexagames"
+    partes = [p for p in path.split("/") if p and p.lower() not in ("games", "game")]
+    slug = partes[-1] if partes else "jogo-steamrip"
     slug = re.sub(r"\.(html|php)$", "", slug, flags=re.IGNORECASE).lower()
     slug = re.sub(r"[^a-z0-9-]+", "-", slug).strip("-")
-    return slug or "jogo-rexagames"
+    return slug or "jogo-steamrip"
 
 
 def limpar_nome_jogo(titulo_raw, id_jogo):
     t = (titulo_raw or "").strip()
-    t = re.sub(r"\s*[\|\-–—]\s*RexaGames.*$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"\s*[\|\-–—]\s*SteamRIP.*$", "", t, flags=re.IGNORECASE).strip()
     t = re.sub(r"\s*Free\s*Download.*$", "", t, flags=re.IGNORECASE).strip()
     t = re.sub(r"\s+", " ", t).strip()
-    if t and t.lower() not in ("rexagames", "home", "just a moment...", "attention required!"):
+    if t and t.lower() not in ("steamrip", "home", "just a moment...", "attention required!"):
         return t
     return id_jogo.replace("-", " ").title()
 
@@ -394,162 +393,105 @@ def localizar_e_clicar_copiar(aba):
     return False
 
 
-def extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras):
+def extrair_links_e_mirrors_pagina(context, page, paginas_seguras):
     links_extraidos = {}
-    meta_zeilink = {"tamanho": "", "versao": "", "bloqueado_bot": False}
-    aba = None
+    urls_ja_coletadas = set()
 
     try:
-        aba = context.new_page()
-        aba.set_default_timeout(25000)
+        candidatos_dom = page.evaluate(
+            """() => {
+                const out = [];
+                const pushUrl = (u, label) => {
+                    if (!u) return;
+                    const s = String(u).trim();
+                    if (s.startsWith('http') || s.startsWith('magnet:')) {
+                        out.push({ url: s, label: (label || '').trim() });
+                    }
+                };
+                for (const a of document.querySelectorAll('a[href]')) {
+                    const txt = (a.innerText || a.textContent || a.getAttribute('title') || a.getAttribute('aria-label') || '').trim();
+                    pushUrl(a.getAttribute('href'), txt);
+                }
+                for (const b of document.querySelectorAll('button, [role="button"]')) {
+                    const txt = (b.innerText || b.textContent || b.getAttribute('title') || b.getAttribute('aria-label') || '').trim();
+                    for (const attr of ['data-href', 'data-url', 'data-link']) {
+                        if (b.hasAttribute(attr)) pushUrl(b.getAttribute(attr), txt);
+                    }
+                }
+                return out;
+            }"""
+        ) or []
+    except Exception:
+        candidatos_dom = []
 
-        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=45000)
-        bloqueado = aguardar_desafio_cloudflare(aba, max_segundos=16)
-        if bloqueado:
-            meta_zeilink["bloqueado_bot"] = True
-            print("🛡️ ZeiLink bloqueou o IP do runner no desafio da Cloudflare.")
-            return links_extraidos, meta_zeilink
+    for item in candidatos_dom:
+        u = (item.get("url") or "").strip()
+        lbl = (item.get("label") or "").strip()
+        if not u or u in urls_ja_coletadas or url_parece_anuncio_ou_invalida(u):
+            continue
+        low_u = u.lower()
+        low_l = lbl.lower()
+        if any(srv in low_u or srv in low_l for srv in SERVIDORES_CONHECIDOS) or u.startswith("magnet:"):
+            chave = normalizar_chave_servidor(lbl, u)
+            if not chave:
+                continue
+            urls_ja_coletadas.add(u)
+            if chave not in links_extraidos:
+                links_extraidos[chave] = u
+            else:
+                idx = 2
+                while f"{chave}_{idx}" in links_extraidos:
+                    idx += 1
+                links_extraidos[f"{chave}_{idx}"] = u
 
-        aba.wait_for_timeout(2000)
-        fechar_abas_anuncio(context, paginas_seguras | {aba})
+    padrao_srvs = "|".join(re.escape(s) for s in SERVIDORES_CONHECIDOS)
+    botoes_srv = page.evaluate(
+        f"""() => {{
+            const out = [];
+            const els = Array.from(document.querySelectorAll('a, button, [role="button"], [role="tab"]'));
+            const rx = new RegExp('({padrao_srvs})', 'i');
+            for (const el of els) {{
+                const txt = (el.innerText || el.textContent || el.getAttribute('title') || '').trim();
+                const href = (el.getAttribute('href') || '').trim();
+                if ((txt && txt.length <= 45 && rx.test(txt)) || rx.test(href)) {{
+                    const limpo = txt || href;
+                    if (!out.includes(limpo)) out.push(limpo);
+                }}
+            }}
+            return out;
+        }}"""
+    ) or []
 
-        texto_z = ""
+    for srv in botoes_srv[:15]:
         try:
-            texto_z = aba.inner_text("body") or ""
-        except Exception:
-            texto_z = ""
+            limpar_clipboard(page)
+            loc = page.locator(f"a:has-text('{srv}'), button:has-text('{srv}')").first
+            if loc.count() > 0:
+                loc.scroll_into_view_if_needed(timeout=2500)
+                loc.click(timeout=3500)
+                page.wait_for_timeout(800)
+                fechar_abas_anuncio(context, paginas_seguras)
 
-        meta_zeilink["tamanho"] = extrair_tamanho(texto_z)
-        meta_zeilink["versao"] = extrair_versao("", texto_z)
-
-        try:
-            aba.evaluate(
-                """() => {
-                    const cb = document.querySelector('input[type="checkbox"]');
-                    if (cb && !cb.checked) cb.click();
-                }"""
-            )
-            aba.wait_for_timeout(500)
+                clip_url = tentar_ler_clipboard(page)
+                if clip_url and clip_url not in urls_ja_coletadas:
+                    chave = normalizar_chave_servidor(srv, clip_url)
+                    if chave:
+                        urls_ja_coletadas.add(clip_url)
+                        if chave not in links_extraidos:
+                            links_extraidos[chave] = clip_url
         except Exception:
             pass
 
-        padrao_srvs = "|".join(re.escape(s) for s in SERVIDORES_CONHECIDOS)
-        nomes_servidores = aba.evaluate(
-            f"""() => {{
-                const out = [];
-                const els = Array.from(document.querySelectorAll('button, [role="tab"], a, div, span'));
-                const rx = new RegExp('^({padrao_srvs})(?:\\\\s*\\\\d+)?$', 'i');
-                for (const el of els) {{
-                    const txt = (el.innerText || el.textContent || '').trim();
-                    if (!txt || txt.length > 35) continue;
-                    const m = txt.match(rx);
-                    if (m) {{
-                        const limpo = m[1].trim();
-                        if (!out.some(x => x.toLowerCase() === limpo.toLowerCase())) {{
-                            out.push(limpo);
-                        }}
-                    }}
-                }}
-                return out;
-            }}"""
-        ) or []
-
-        if not nomes_servidores:
-            nomes_servidores = [""]
-
-        urls_ja_coletadas = set()
-
-        for srv in nomes_servidores:
-            if srv:
-                try:
-                    btn_srv = aba.locator(
-                        f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
-                    ).first
-                    if btn_srv.count() > 0:
-                        btn_srv.scroll_into_view_if_needed(timeout=3000)
-                        btn_srv.click(timeout=4000)
-                        aba.wait_for_timeout(1000)
-                        fechar_abas_anuncio(context, paginas_seguras | {aba})
-                except Exception:
-                    pass
-
-            url_servidor = ""
-
-            for _ in range(3):
-                if aba.url != zeilink_url:
-                    try:
-                        aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                        aba.wait_for_timeout(1500)
-                        if srv:
-                            btn_srv = aba.locator(
-                                f"button:has-text('{srv}'), [role='tab']:has-text('{srv}'), a:has-text('{srv}'), div:has-text('{srv}')"
-                            ).first
-                            if btn_srv.count() > 0:
-                                btn_srv.click(timeout=4000)
-                                aba.wait_for_timeout(900)
-                    except Exception:
-                        break
-
-                fechar_abas_anuncio(context, paginas_seguras | {aba})
-                limpar_clipboard(aba)
-
-                try:
-                    clicou = localizar_e_clicar_copiar(aba)
-                    if not clicou:
-                        break
-                    aba.wait_for_timeout(500)
-                    fechar_abas_anuncio(context, paginas_seguras | {aba})
-
-                    if aba.url and aba.url != zeilink_url and not url_parece_anuncio_ou_invalida(aba.url):
-                        url_servidor = aba.url
-                        try:
-                            aba.goto(zeilink_url, wait_until="domcontentloaded", timeout=35000)
-                            aba.wait_for_timeout(1200)
-                        except Exception:
-                            pass
-                        break
-
-                    clip_url = tentar_ler_clipboard(aba)
-                    if clip_url and clip_url not in urls_ja_coletadas:
-                        url_servidor = clip_url
-                        break
-                except Exception:
-                    aba.wait_for_timeout(500)
-                    fechar_abas_anuncio(context, paginas_seguras | {aba})
-
-            if url_servidor and not url_parece_anuncio_ou_invalida(url_servidor):
-                urls_ja_coletadas.add(url_servidor)
-                chave_base = normalizar_chave_servidor(srv, url_servidor)
-                if not chave_base:
-                    continue
-                if chave_base not in links_extraidos:
-                    links_extraidos[chave_base] = url_servidor
-                else:
-                    idx = 2
-                    while f"{chave_base}_{idx}" in links_extraidos:
-                        idx += 1
-                    links_extraidos[f"{chave_base}_{idx}"] = url_servidor
-
-    except Exception as e:
-        print(f"⚠️ Erro ao ler ZeiLink '{zeilink_url}': {e}")
-    finally:
-        if aba is not None:
-            try:
-                aba.close()
-            except Exception:
-                pass
-
-    return links_extraidos, meta_zeilink
+    return links_extraidos
 
 
-def extrair_dados_rexagames(url_alvo, headless=False, forcar_headed=False):
-    print(f"🔎 Extraindo RexaGames: {url_alvo}")
+def extrair_dados_steamrip(url_alvo, headless=False, forcar_headed=False):
+    print(f"🔎 Extraindo SteamRIP: {url_alvo}")
     id_jogo = gerar_id_jogo(url_alvo)
 
     resultado = {
         "id": id_jogo,
         "url_origem": url_alvo,
-        "zeilink": "",
         "nome": id_jogo.replace("-", " ").title(),
         "versao": "",
         "extra": "",
@@ -601,7 +543,7 @@ def extrair_dados_rexagames(url_alvo, headless=False, forcar_headed=False):
         try:
             page.goto(url_alvo, wait_until="domcontentloaded", timeout=90000)
             aguardar_desafio_cloudflare(page, max_segundos=14)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(2500)
             fechar_abas_anuncio(context, paginas_seguras)
 
             titulo_completo = ""
@@ -673,78 +615,15 @@ def extrair_dados_rexagames(url_alvo, headless=False, forcar_headed=False):
                 "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
             ).first
             if btn_dl_jogo.count() > 0:
-                btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
-                btn_dl_jogo.click(timeout=5000)
-                page.wait_for_timeout(2500)
-                fechar_abas_anuncio(context, paginas_seguras)
+                try:
+                    btn_dl_jogo.scroll_into_view_if_needed(timeout=4000)
+                    btn_dl_jogo.click(timeout=5000)
+                    page.wait_for_timeout(2000)
+                    fechar_abas_anuncio(context, paginas_seguras)
+                except Exception:
+                    pass
 
-            zeilink_url = ""
-            antes_paginas = list(context.pages)
-
-            zeilink_url = page.evaluate(
-                """() => {
-                    for (const a of document.querySelectorAll('a[href]')) {
-                        const h = (a.getAttribute('href') || '').trim();
-                        if (h.includes('zeilink.net')) return h;
-                    }
-                    return '';
-                }"""
-            ) or ""
-
-            if not zeilink_url:
-                modal_dl = page.locator(
-                    "[role='dialog'] button:has-text('Download'), [role='dialog'] a:has-text('Download'), .modal button:has-text('Download'), .modal a:has-text('Download')"
-                ).first
-                if modal_dl.count() == 0:
-                    todos_dl = page.locator(
-                        "button:has-text('Download'), a:has-text('Download'), [role='button']:has-text('Download')"
-                    )
-                    if todos_dl.count() > 1:
-                        modal_dl = todos_dl.nth(1)
-
-                if modal_dl.count() > 0:
-                    try:
-                        modal_dl.click(timeout=5000)
-                    except Exception:
-                        pass
-
-                    prazo = time.time() + 10.0
-                    while time.time() < prazo:
-                        page.wait_for_timeout(700)
-                        for p_nova in list(context.pages):
-                            if p_nova not in antes_paginas:
-                                u_nova = (p_nova.url or "").strip()
-                                if "zeilink.net" in u_nova.lower():
-                                    zeilink_url = u_nova
-                                    break
-                        if zeilink_url:
-                            break
-
-                        zeilink_url = page.evaluate(
-                            """() => {
-                                for (const a of document.querySelectorAll('a[href]')) {
-                                    const h = (a.getAttribute('href') || '').trim();
-                                    if (h.includes('zeilink.net')) return h;
-                                }
-                                return '';
-                            }"""
-                        ) or ""
-                        if zeilink_url:
-                            break
-
-            fechar_abas_anuncio(context, paginas_seguras)
-
-            if zeilink_url:
-                resultado["zeilink"] = zeilink_url
-                print(f"🔗 ZeiLink encontrado: {zeilink_url}")
-                links_z, meta_z = extrair_links_e_dados_zeilink(context, zeilink_url, paginas_seguras)
-                resultado["links"] = links_z
-                if not resultado["tamanho"] and meta_z.get("tamanho"):
-                    resultado["tamanho"] = meta_z["tamanho"]
-                if not resultado["versao"] and meta_z.get("versao"):
-                    resultado["versao"] = meta_z["versao"]
-            else:
-                print("⚠️ ZeiLink não apareceu após os cliques no modal.")
+            resultado["links"] = extrair_links_e_mirrors_pagina(context, page, paginas_seguras)
 
         except Exception as e:
             print(f"❌ Erro ao extrair '{url_alvo}': {e}")
@@ -758,7 +637,7 @@ def salvar_jogo_firebase(dados_novos):
     id_jogo = dados_novos["id"]
     tem_metadados = any(
         bool(dados_novos.get(campo))
-        for campo in ("nome", "versao", "extra", "tamanho", "foto", "zeilink")
+        for campo in ("nome", "versao", "extra", "tamanho", "foto")
     )
     if not dados_novos.get("links") and not tem_metadados:
         print(f"⚠️ Nenhum dado ou link válido encontrado para '{id_jogo}'. Nada enviado ao Firebase.")
@@ -788,7 +667,6 @@ def salvar_jogo_firebase(dados_novos):
         mudou_nome = (atual.get("nome") or "") != (dados_novos.get("nome") or "")
         mudou_tamanho = (atual.get("tamanho") or "") != (dados_novos.get("tamanho") or "")
         mudou_foto = (atual.get("foto") or "") != (dados_novos.get("foto") or "")
-        mudou_zeilink = (atual.get("zeilink") or "") != (dados_novos.get("zeilink") or "")
 
         if not FORCE_UPDATE and not any((
             mudou_links,
@@ -797,7 +675,6 @@ def salvar_jogo_firebase(dados_novos):
             mudou_nome,
             mudou_tamanho,
             mudou_foto,
-            mudou_zeilink,
         )):
             print(
                 f"⏩ '{id_jogo}' sem alterações em links, versão ou extra "
@@ -818,8 +695,6 @@ def salvar_jogo_firebase(dados_novos):
             motivos.append("tamanho")
         if mudou_foto:
             motivos.append("foto")
-        if mudou_zeilink:
-            motivos.append("zeilink")
 
         payload = {
             "id": id_jogo,
@@ -828,10 +703,9 @@ def salvar_jogo_firebase(dados_novos):
             "extra": dados_novos["extra"],
             "tamanho": dados_novos["tamanho"],
             "foto": dados_novos["foto"],
-            "zeilink": dados_novos["zeilink"],
             "links": links_finais,
             "url_origem": dados_novos["url_origem"],
-            "fonte": "rexagames",
+            "fonte": "steamrip",
         }
 
         ref.set(payload)
@@ -840,7 +714,6 @@ def salvar_jogo_firebase(dados_novos):
             f"Versão: {payload['versao'] or '-'} | "
             f"Extra: {payload['extra'] or '-'} | "
             f"Tamanho: {payload['tamanho'] or '-'} | "
-            f"ZeiLink: {payload['zeilink'] or '-'} | "
             f"Links: {len(payload['links'])}"
         )
         if payload["links"]:
@@ -874,7 +747,7 @@ def processar_url(url_alvo, headless=False, forcar_headed=False):
         return
 
     print("\n==================================================")
-    dados = extrair_dados_rexagames(url_limpa, headless=headless, forcar_headed=forcar_headed)
+    dados = extrair_dados_steamrip(url_limpa, headless=headless, forcar_headed=forcar_headed)
     ok = salvar_jogo_firebase(dados)
     if ok:
         registrar_na_lista(url_limpa)
