@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import json
+import time
 import shutil
 import subprocess
 from urllib.parse import urlparse, urljoin
@@ -256,30 +257,66 @@ def _registrar_link(links_extraidos, urls_ja_coletadas, nome_srv, url):
         links_extraidos[f"{chave}_{idx}"] = u
 
 
-def _secao_bate_alvo(titulo_secao, alvo):
-    t = re.sub(r"\s+", " ", (titulo_secao or "").lower()).strip()
+def _normalizar_texto(txt):
+    return re.sub(r"\s+", " ", (txt or "").lower()).strip()
+
+
+def _regras_secao_estrita(alvo):
+    """Retorna regras especificas da versao (ignorando gatilhos de subpagina como 'download ...')."""
+    match_especifico = []
+    for x in (alvo.get("match_any") or []):
+        m = _normalizar_texto(x)
+        if not m:
+            continue
+        if m.startswith("download ") or m.startswith("gta-"):
+            continue
+        match_especifico.append(m)
+
+    exclude_any = [_normalizar_texto(x) for x in (alvo.get("exclude_any") or []) if x.strip()]
+    return match_especifico, exclude_any
+
+
+def _secao_bate_versao(titulo_secao, alvo):
+    t = _normalizar_texto(titulo_secao)
     if not t:
         return False
-    match_any = [
-        re.sub(r"\s+", " ", x.lower().strip())
-        for x in (alvo.get("match_any") or [])
-        if x.strip()
-    ]
-    exclude_any = [
-        re.sub(r"\s+", " ", x.lower().strip())
-        for x in (alvo.get("exclude_any") or [])
-        if x.strip()
-    ]
+    match_especifico, exclude_any = _regras_secao_estrita(alvo)
 
     if any(ex in t for ex in exclude_any):
         return False
-    if match_any:
-        return any(m in t for m in match_any)
+    if match_especifico:
+        return any(m in t for m in match_especifico)
     return True
 
 
+def _item_aponta_subpagina_alvo(item, alvo):
+    """Verifica se o link/botao da secao leva a subpagina interna do winlator.gitlab.io daquele alvo."""
+    u = (item.get("url") or "").strip()
+    lbl = _normalizar_texto(item.get("label") or "")
+    if not u:
+        return False
+    parsed = urlparse(u)
+    if "winlator.gitlab.io" not in parsed.netloc.lower():
+        return False
+
+    path_low = parsed.path.lower()
+    if any(bad in path_low for bad in ("/blog", "/search", "/download")):
+        return False
+
+    gatilhos = [_normalizar_texto(x) for x in (alvo.get("match_any") or []) if x.strip()]
+    if any(g in lbl or g in path_low for g in gatilhos):
+        return True
+
+    if "/game/" in path_low and any(k in path_low for k in ("lite", "superlite", "gb", "v7", "v6", "v5", "v13", "v12")):
+        _, exclude_any = _regras_secao_estrita(alvo)
+        if not any(ex in path_low or ex in lbl for ex in exclude_any):
+            return True
+
+    return False
+
+
 def extrair_secoes_pagina(page, url_base):
-    """Agrupa links e sublinks internos por titulo de secao."""
+    """Agrupa links e sublinks internos por cabecalho/secao da pagina."""
     return page.evaluate(
         """(baseUrl) => {
             const root = document.querySelector('main, article, .content, .container, body') || document.body;
@@ -303,6 +340,7 @@ def extrair_secoes_pagina(page, url_base):
             if (!headings.length) {
                 return [{
                     titulo: document.title || '',
+                    texto: (root.innerText || '').trim(),
                     items: coletarItens(root)
                 }];
             }
@@ -312,16 +350,19 @@ def extrair_secoes_pagina(page, url_base):
                 const nextH = headings[i + 1] || null;
                 const titulo = (h.innerText || h.textContent || '').trim();
                 const frag = document.createElement('div');
+                const trechosTexto = [titulo];
 
                 let cur = h.nextElementSibling;
                 while (cur && cur !== nextH) {
                     if (nextH && (cur.contains(nextH) || nextH.contains(cur))) break;
+                    trechosTexto.push((cur.innerText || cur.textContent || '').trim());
                     frag.appendChild(cur.cloneNode(true));
                     cur = cur.nextElementSibling;
                 }
 
                 sections.push({
                     titulo,
+                    texto: trechosTexto.filter(Boolean).join('\\n'),
                     items: coletarItens(frag)
                 });
             }
@@ -330,6 +371,45 @@ def extrair_secoes_pagina(page, url_base):
         }""",
         url_base,
     ) or []
+
+
+def extrair_links_da_subpagina_por_alvo(context, paginas_seguras, url_subpagina, alvo):
+    """Abre subpagina interna do winlator.gitlab.io e extrai SOMENTE os links da secao que bate com o alvo."""
+    if not url_subpagina:
+        return []
+
+    sub_page = None
+    try:
+        sub_page = context.new_page()
+        sub_page.set_default_timeout(25000)
+        sub_page.goto(url_subpagina, wait_until="domcontentloaded", timeout=45000)
+        sub_page.wait_for_timeout(1600)
+        fechar_abas_anuncio(context, paginas_seguras | {sub_page})
+
+        if not url_parece_anuncio_ou_invalida(sub_page.url) and "winlator.gitlab.io" not in urlparse(sub_page.url).netloc.lower():
+            return [("", sub_page.url)]
+
+        secoes_sub = extrair_secoes_pagina(sub_page, sub_page.url or url_subpagina)
+        secoes_validas = [s for s in secoes_sub if _secao_bate_versao(s.get("titulo"), alvo)]
+
+        encontrados = []
+        for sec in secoes_validas:
+            for it in sec.get("items") or []:
+                u = (it.get("url") or "").strip()
+                lbl = (it.get("label") or "").strip()
+                if u and not url_parece_anuncio_ou_invalida(u):
+                    low = (u + " " + lbl).lower()
+                    if any(srv in low for srv in SERVIDORES_CONHECIDOS) or u.startswith("magnet:"):
+                        encontrados.append((lbl, u))
+        return encontrados
+    except Exception:
+        return []
+    finally:
+        if sub_page is not None:
+            try:
+                sub_page.close()
+            except Exception:
+                pass
 
 
 def processar_alvo_winlator(context, page, paginas_seguras, alvo):
@@ -349,6 +429,7 @@ def processar_alvo_winlator(context, page, paginas_seguras, alvo):
 
     links_extraidos = {}
     urls_ja_coletadas = set()
+    subpaginas_visitadas = set()
 
     try:
         if (page.url or "").rstrip("/") != url_alvo.rstrip("/"):
@@ -364,7 +445,7 @@ def processar_alvo_winlator(context, page, paginas_seguras, alvo):
                     resultado["foto"] = urljoin(url_alvo, foto)
 
         secoes = extrair_secoes_pagina(page, page.url or url_alvo)
-        secoes_filtradas = [s for s in secoes if _secao_bate_alvo(s.get("titulo"), alvo)]
+        secoes_filtradas = [s for s in secoes if _secao_bate_versao(s.get("titulo"), alvo)]
 
         for sec in secoes_filtradas:
             for item in sec.get("items") or []:
@@ -377,6 +458,13 @@ def processar_alvo_winlator(context, page, paginas_seguras, alvo):
                     low = (u_item + " " + lbl_item).lower()
                     if any(srv in low for srv in SERVIDORES_CONHECIDOS) or u_item.startswith("magnet:"):
                         _registrar_link(links_extraidos, urls_ja_coletadas, lbl_item, u_item)
+                elif _item_aponta_subpagina_alvo(item, alvo):
+                    u_sub = u_item.rstrip("/")
+                    if u_sub not in subpaginas_visitadas:
+                        subpaginas_visitadas.add(u_sub)
+                        itens_sub = extrair_links_da_subpagina_por_alvo(context, paginas_seguras, u_item, alvo)
+                        for srv_sub, link_sub in itens_sub:
+                            _registrar_link(links_extraidos, urls_ja_coletadas, srv_sub or lbl_item, link_sub)
 
         resultado["links"] = links_extraidos
     except Exception as e:
