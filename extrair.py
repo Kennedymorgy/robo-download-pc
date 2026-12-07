@@ -34,6 +34,8 @@ ARQUIVO_JOGOS = os.path.join(PASTA_BASE, "jogos.txt")
 
 DOMINIOS_IGNORADOS = (
     "steamrip.com",
+    "bzzhr.to",
+    "bzzhr",
     "filekeeper.net",
     "filekeeper",
     "filek",
@@ -70,7 +72,6 @@ SERVIDORES_CONHECIDOS = (
     "gofile",
     "pixeldrain",
     "buzzheavier",
-    "bzzhr",
     "megadb",
     "akirabox",
     "akira",
@@ -84,7 +85,6 @@ SERVIDORES_CONHECIDOS = (
 )
 
 MAPA_ALIASES_SERVIDOR = {
-    "bzzhr": "buzzheavier",
     "datanode": "datanodes",
     "viking": "vikingfile",
     "akira": "akirabox",
@@ -316,7 +316,7 @@ def normalizar_chave_servidor(nome_srv, url=""):
         except Exception:
             base = "mirror"
     chave = re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
-    if chave in ("filek", "filekeeper"):
+    if chave in ("filek", "filekeeper", "bzzhr"):
         return ""
     chave = MAPA_ALIASES_SERVIDOR.get(chave, chave)
     return chave or "mirror"
@@ -452,7 +452,6 @@ def extrair_links_e_mirrors_pagina(context, page, paginas_seguras, url_base=""):
         if any(srv in low_u or srv in low_l for srv in SERVIDORES_CONHECIDOS) or u.startswith("magnet:"):
             _registrar_link(links_extraidos, urls_ja_coletadas, lbl, u)
 
-    # Localiza blocos com nome de servidor + botao DOWNLOAD HERE proximo
     padrao_srvs = "|".join(re.escape(s) for s in SERVIDORES_CONHECIDOS)
     blocos_dl = page.evaluate(
         f"""() => {{
