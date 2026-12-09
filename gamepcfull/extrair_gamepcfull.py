@@ -201,9 +201,33 @@ def normalizar_chave_srv(rotulo):
     return limpo
 
 
-def chave_versao_firebase(rotulo_versao):
-    chave = re.sub(r"[^a-z0-9]+", "_", (rotulo_versao or "").strip().lower()).strip("_")
-    return chave or "principal"
+def normalizar_versao_cabecalho(texto_cabecalho):
+    """Extrai versao limpa (ex: 'v1.71-RUNE', 'v1.60-RUNE', 'v1.50') ignorando frases de nota."""
+    limpo = re.sub(r"\s+", " ", (texto_cabecalho or "").strip())
+    if not limpo:
+        return ""
+    if re.search(r"\b(notes?|you need to install|following releases|how to install|requirements)\b", limpo, flags=re.I):
+        return ""
+
+    m = re.search(
+        r"\b(?:update|patch|hotfix|version|v)?\s*(v?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?)\b",
+        limpo,
+        flags=re.I,
+    )
+    if not m:
+        return ""
+
+    raw_ver = m.group(1).strip()
+    v_num = raw_ver if raw_ver.lower().startswith("v") else f"v{raw_ver}"
+
+    m_grp = re.search(r"\b" + re.escape(raw_ver) + r"\s*[-_]\s*([A-Za-z0-9]+)\b", limpo)
+    if m_grp and "-" not in v_num:
+        v_num = f"{v_num}-{m_grp.group(1).strip()}"
+
+    prefixo = "Update " if re.search(r"\bupdate\b", limpo, flags=re.I) else ""
+    rotulo = f"{prefixo}{v_num}".strip()
+    chave = re.sub(r"[^a-z0-9]+", "_", v_num.lower()).strip("_")
+    return rotulo, v_num, chave
 
 
 def url_invalida_ou_anuncio(url):
@@ -253,11 +277,9 @@ def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo, versoes_extraidas=N
             versao = v if v.lower().startswith("v") else f"v{v}"
 
     if versoes_extraidas:
-        ultima_rotulo = list(versoes_extraidas.keys())[-1]
-        m_u = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?\b", ultima_rotulo)
-        if m_u:
-            vu = m_u.group(0).strip()
-            versao = vu if vu.lower().startswith("v") else f"v{vu}"
+        for v_item in versoes_extraidas.values():
+            if isinstance(v_item, dict) and v_item.get("versao"):
+                versao = v_item["versao"]
 
     nome = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", base_tit)
     nome = re.sub(r"\s+", " ", nome).strip(" -|–—")
@@ -382,7 +404,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
                 except Exception:
                     pass
 
-            page.wait_for_timeout(1300)
+            page.wait_for_timeout(1200)
 
             for p_ext in list(context.pages):
                 if p_ext not in paginas_seguras:
@@ -446,11 +468,9 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         """() => {
             const out = [];
             let currentSection = '';
-            let currentVersion = '';
+            let currentVersionRaw = '';
             let pendingHostLabel = '';
             let counter = 0;
-
-            const isBlock = (tag) => ['h1','h2','h3','h4','h5','h6','strong','b','p','div','li','ul','ol','section','article'].includes(tag);
 
             const all = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,p,div,li,a'));
             for (const el of all) {
@@ -461,26 +481,39 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
 
                     if (!firstLine) continue;
 
-                    if (/^(installation guide|comments|leave a reply|related posts|minimum requirements|recommended requirements|how to install)$/i.test(firstLine)) {
+                    if (/^(installation guide|comments|leave a reply|related posts|minimum requirements|recommended requirements|how to install|admin note)$/i.test(firstLine)) {
                         currentSection = '';
                         pendingHostLabel = '';
                         continue;
                     }
 
+                    // Ignora listas de aviso ("You need to install the following releases...")
+                    if (/^(you need to install|following releases|notes?:)/i.test(firstLine)) {
+                        continue;
+                    }
+
                     if (/^download links?$/i.test(firstLine)) {
                         currentSection = currentSection || 'single';
+                        currentVersionRaw = '';
                         pendingHostLabel = '';
                         continue;
                     }
 
-                    // Detecta cabecalhos de versoes / updates (ex: "NARUTO X BORUTO ... Update v1.70-RUNE" ou "Update v1.60")
-                    if (/\\b(update|patch|hotfix|dlc|repack|version|v\\d+\\.\\d+)\\b/i.test(firstLine) && firstLine.length <= 140 && !/^link\\s+/i.test(firstLine)) {
-                        currentVersion = firstLine;
+                    // Cabecalho real de versao ou update (ex: "NARUTO X BORUTO ... Update v1.70-RUNE")
+                    const isHeadingOrBold = ['h1','h2','h3','h4','h5','h6','strong','b'].includes(tag);
+                    if (
+                        isHeadingOrBold &&
+                        firstLine.length <= 150 &&
+                        !/^link\\s+/i.test(firstLine) &&
+                        !/^(filecrypt|keeplinks|singlelink|torrent):?$/i.test(firstLine) &&
+                        /\\b(update|patch|hotfix|dlc|version)\\b/i.test(firstLine)
+                    ) {
+                        currentVersionRaw = firstLine;
+                        currentSection = '';
                         pendingHostLabel = '';
                         continue;
                     }
 
-                    // Detecta "Link OneDrive:", "Link Send.cm:", "Link MegaUp:", etc.
                     const mLinkHost = firstLine.match(/^link\\s+([a-z0-9.\\-_]+):?$/i);
                     if (mLinkHost) {
                         currentSection = currentSection || 'single';
@@ -503,6 +536,11 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                         pendingHostLabel = '';
                         continue;
                     }
+                    if (/^torrent:?$/i.test(firstLine)) {
+                        currentSection = 'torrent';
+                        pendingHostLabel = '';
+                        continue;
+                    }
                 }
 
                 if (tag === 'a') {
@@ -510,12 +548,12 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     const href = (el.getAttribute('href') || '').trim();
                     const label = (/^download$/i.test(rawLabel) && pendingHostLabel) ? pendingHostLabel : rawLabel;
 
-                    if (label) {
+                    if (label && currentSection && currentSection !== 'torrent') {
                         counter += 1;
                         el.setAttribute('data-gpc-sec-idx', String(counter));
                         out.push({
-                            section: currentSection || 'single',
-                            versionLabel: currentVersion,
+                            section: currentSection,
+                            versionRaw: currentVersionRaw,
                             label,
                             href,
                             secIdx: String(counter)
@@ -535,7 +573,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
 
     for item in blocos:
         sec = item.get("section") if item.get("section") in secoes_base else "single"
-        ver_lbl = (item.get("versionLabel") or "").strip()
+        ver_raw = (item.get("versionRaw") or "").strip()
         lbl = (item.get("label") or "").strip()
         href = desembrulhar_url(item.get("href") or "")
         sec_idx = (item.get("secIdx") or "").strip()
@@ -546,8 +584,19 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
             if not chave_final:
                 continue
             tupla = (lbl, chave_final, href, sec_idx)
-            if ver_lbl:
-                versoes_itens.setdefault(ver_lbl, {"filecrypt": [], "keeplinks": [], "single": []})[sec].append(tupla)
+
+            parsed_ver = normalizar_versao_cabecalho(ver_raw) if ver_raw else None
+            if parsed_ver:
+                rotulo_v, v_num, v_key = parsed_ver
+                versoes_itens.setdefault(
+                    v_key,
+                    {
+                        "rotulo": rotulo_v,
+                        "versao": v_num,
+                        "tipo": "update" if re.search(r"\b(update|patch|hotfix)\b", ver_raw, flags=re.I) else "versao",
+                        "secs": {"filecrypt": [], "keeplinks": [], "single": []},
+                    },
+                )["secs"][sec].append(tupla)
             else:
                 secoes_base[sec].append(tupla)
 
@@ -561,9 +610,9 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                 links_organizados[sec_nome] = mapa
 
     versoes_organizadas = {}
-    for ver_rotulo, secs in versoes_itens.items():
+    for v_key, v_dados in versoes_itens.items():
         mapa_ver_secs = {}
-        for sec_nome, itens in secs.items():
+        for sec_nome, itens in v_dados["secs"].items():
             if itens:
                 mapa = _resolver_itens_para_mapa(
                     itens, page, context, paginas_seguras, perfil, forcar_clique=(sec_nome == "single")
@@ -571,20 +620,13 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                 if mapa:
                     mapa_ver_secs[sec_nome] = mapa
         if mapa_ver_secs:
-            v_key = chave_versao_firebase(ver_rotulo)
-            m_v = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?\b", ver_rotulo)
-            v_tag = ""
-            if m_v:
-                vt = m_v.group(0).strip()
-                v_tag = vt if vt.lower().startswith("v") else f"v{vt}"
             versoes_organizadas[v_key] = {
-                "rotulo": ver_rotulo,
-                "versao": v_tag,
-                "tipo": "update" if re.search(r"\b(update|patch|hotfix)\b", ver_rotulo, flags=re.I) else "versao",
+                "rotulo": v_dados["rotulo"],
+                "versao": v_dados["versao"],
+                "tipo": v_dados["tipo"],
                 "links": mapa_ver_secs,
             }
 
-    # Se links_organizados estiver vazio mas houver versões extraídas, preenche links com a última versão
     if not links_organizados and versoes_organizadas:
         ultimo_v = list(versoes_organizadas.values())[-1]
         links_organizados = {k: dict(v) for k, v in ultimo_v["links"].items()}
@@ -727,10 +769,19 @@ def _sanitizar_versoes(versoes_obj):
         links_v = _sanitizar_links_organizados(item.get("links") or {})
         if not links_v:
             continue
-        k_limpa = chave_versao_firebase(v_key or item.get("rotulo") or "")
+        rotulo_limpo = (item.get("rotulo") or "").strip()
+        parsed = normalizar_versao_cabecalho(rotulo_limpo or v_key or "")
+        if parsed:
+            rotulo_final, ver_final, k_limpa = parsed
+        else:
+            k_limpa = re.sub(r"[^a-z0-9]+", "_", (v_key or "").strip().lower()).strip("_")
+            rotulo_final = rotulo_limpo or k_limpa
+            ver_final = (item.get("versao") or "").strip()
+        if not k_limpa:
+            continue
         limpas[k_limpa] = {
-            "rotulo": (item.get("rotulo") or k_limpa).strip(),
-            "versao": (item.get("versao") or "").strip(),
+            "rotulo": rotulo_final,
+            "versao": ver_final,
             "tipo": (item.get("tipo") or "versao").strip(),
             "links": links_v,
         }
@@ -813,6 +864,8 @@ def salvar_firebase(dados, modo="novo"):
             flush=True,
         )
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+        if versoes_finais:
+            print("📦 Versões:", json.dumps(versoes_finais, indent=2, ensure_ascii=False), flush=True)
         return True
 
     versoes_antigas = _sanitizar_versoes(atual.get("versoes") or {})
@@ -843,6 +896,8 @@ def salvar_firebase(dados, modo="novo"):
         flush=True,
     )
     print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
+    if versoes_mescladas:
+        print("📦 Versões:", json.dumps(versoes_mescladas, indent=2, ensure_ascii=False), flush=True)
     return True
 
 
