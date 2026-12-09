@@ -23,7 +23,6 @@ FORCE_UPDATE = os.environ.get("FORCE_UPDATE", "").strip().lower() in ("1", "true
 HEADLESS_MODE = os.environ.get("HEADLESS", "false").strip().lower() not in ("0", "false", "no")
 DEBUG_MODE = os.environ.get("DEBUG", "1").strip().lower() not in ("0", "false", "no")
 
-# Teste sem proxy: desativa o uso de proxy por padrao durante o teste
 USAR_PROXY_TESTE = False
 SEM_PROXY = (not USAR_PROXY_TESTE) or (
     os.environ.get("SEM_PROXY", "1").strip().lower() in ("1", "true", "yes")
@@ -86,6 +85,12 @@ MAPA_SERVIDORES = {
     "akirabox": ("akirabox.com",),
     "filesyard": ("filesyard.com",),
     "fileditch": ("fileditch.com",),
+    "onedrive": ("onedrive.live.com", "1drv.ms", "sharepoint.com"),
+    "1cloudfile": ("1cloudfile.com",),
+    "userscloud": ("userscloud.com",),
+    "anonfiles": ("anonfiles.com",),
+    "bayfiles": ("bayfiles.com",),
+    "bowfile": ("bowfile.com",),
 }
 
 DOMINIOS_HOST_VALIDOS = tuple(
@@ -100,7 +105,6 @@ def dbg(msg):
 
 
 def desembrulhar_url(url):
-    """Extrai a URL real caso venha encapsulada em pixel.wp.com (?u=...) ou com &r= colado."""
     bruta = (url or "").strip()
     if not bruta:
         return ""
@@ -189,11 +193,17 @@ def gerar_id_jogo(url_origem):
 
 def normalizar_chave_srv(rotulo):
     limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (rotulo or "").strip().lower()).strip("_")
+    limpo = re.sub(r"^link_", "", limpo)
     if limpo == "vikingfile":
         return "viking"
     if limpo == "datanode":
         return "datanodes"
     return limpo
+
+
+def chave_versao_firebase(rotulo_versao):
+    chave = re.sub(r"[^a-z0-9]+", "_", (rotulo_versao or "").strip().lower()).strip("_")
+    return chave or "principal"
 
 
 def url_invalida_ou_anuncio(url):
@@ -216,7 +226,7 @@ def url_e_host_valido(url):
     return any(dom in u for dom in DOMINIOS_HOST_VALIDOS)
 
 
-def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo):
+def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo, versoes_extraidas=None):
     base_tit = (titulo_h1 or titulo_aba or "").strip()
     base_tit = re.sub(r"\s*[\|\-–—]\s*GamePCFull.*$", "", base_tit, flags=re.IGNORECASE).strip()
 
@@ -232,15 +242,22 @@ def extrair_metadados(titulo_h1, titulo_aba, corpo, id_jogo):
             extra = f"[{val}]" if g_col else val
 
     versao = ""
-    m_ver_tit = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}\b", base_tit)
+    m_ver_tit = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?\b", base_tit)
     if m_ver_tit:
         v = m_ver_tit.group(0).strip()
         versao = v if v.lower().startswith("v") else f"v{v}"
     if not versao:
-        m_ver_txt = re.search(r"\bversion\s+([Vv]?\d+\.\d+(?:\.\d+){0,3})\b", corpo or "", flags=re.I)
+        m_ver_txt = re.search(r"\bversion\s+([Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?)\b", corpo or "", flags=re.I)
         if m_ver_txt:
             v = m_ver_txt.group(1).strip()
             versao = v if v.lower().startswith("v") else f"v{v}"
+
+    if versoes_extraidas:
+        ultima_rotulo = list(versoes_extraidas.keys())[-1]
+        m_u = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?\b", ultima_rotulo)
+        if m_u:
+            vu = m_u.group(0).strip()
+            versao = vu if vu.lower().startswith("v") else f"v{vu}"
 
     nome = re.sub(r"\[[^\]]*\]|\([^\)]*\)", "", base_tit)
     nome = re.sub(r"\s+", " ", nome).strip(" -|–—")
@@ -394,50 +411,118 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
     return href_direto if url_e_host_valido(href_direto) else ""
 
 
+def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, forcar_clique=False):
+    mapa_sec = {}
+    for rotulo, chave_srv, href_ini, sec_idx in itens:
+        loc = page.locator(f"a[data-gpc-sec-idx='{sec_idx}']").first
+        url_capt = ""
+        if loc.count() > 0:
+            url_capt = clicar_e_capturar_url(
+                loc,
+                page,
+                context,
+                paginas_seguras,
+                perfil,
+                forcar_clique=forcar_clique,
+            )
+        if not url_capt and url_e_host_valido(href_ini):
+            url_capt = href_ini
+        url_capt = desembrulhar_url(url_capt)
+        if url_capt and url_e_host_valido(url_capt):
+            prev = mapa_sec.get(chave_srv)
+            if prev is None:
+                mapa_sec[chave_srv] = url_capt
+            elif isinstance(prev, str):
+                if prev != url_capt:
+                    mapa_sec[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
+            elif isinstance(prev, dict):
+                if url_capt not in prev.values():
+                    prev[f"parte_{len(prev) + 1}"] = url_capt
+    return mapa_sec
+
+
 def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     blocos = page.evaluate(
         """() => {
             const out = [];
             let currentSection = '';
+            let currentVersion = '';
+            let pendingHostLabel = '';
             let counter = 0;
 
-            const all = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,p,div,li,ul,a'));
+            const isBlock = (tag) => ['h1','h2','h3','h4','h5','h6','strong','b','p','div','li','ul','ol','section','article'].includes(tag);
+
+            const all = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,p,div,li,a'));
             for (const el of all) {
                 const tag = el.tagName.toLowerCase();
                 if (tag !== 'a') {
                     const directText = (el.innerText || '').trim();
                     const firstLine = directText.split('\\n')[0].trim();
+
+                    if (!firstLine) continue;
+
+                    if (/^(installation guide|comments|leave a reply|related posts|minimum requirements|recommended requirements|how to install)$/i.test(firstLine)) {
+                        currentSection = '';
+                        pendingHostLabel = '';
+                        continue;
+                    }
+
+                    if (/^download links?$/i.test(firstLine)) {
+                        currentSection = currentSection || 'single';
+                        pendingHostLabel = '';
+                        continue;
+                    }
+
+                    // Detecta cabecalhos de versoes / updates (ex: "NARUTO X BORUTO ... Update v1.70-RUNE" ou "Update v1.60")
+                    if (/\\b(update|patch|hotfix|dlc|repack|version|v\\d+\\.\\d+)\\b/i.test(firstLine) && firstLine.length <= 140 && !/^link\\s+/i.test(firstLine)) {
+                        currentVersion = firstLine;
+                        pendingHostLabel = '';
+                        continue;
+                    }
+
+                    // Detecta "Link OneDrive:", "Link Send.cm:", "Link MegaUp:", etc.
+                    const mLinkHost = firstLine.match(/^link\\s+([a-z0-9.\\-_]+):?$/i);
+                    if (mLinkHost) {
+                        currentSection = currentSection || 'single';
+                        pendingHostLabel = mLinkHost[1].trim();
+                        continue;
+                    }
+
                     if (/^filecrypt:?$/i.test(firstLine)) {
                         currentSection = 'filecrypt';
+                        pendingHostLabel = '';
                         continue;
                     }
                     if (/^keeplinks:?$/i.test(firstLine)) {
                         currentSection = 'keeplinks';
+                        pendingHostLabel = '';
                         continue;
                     }
                     if (/^singlelink:?$/i.test(firstLine)) {
                         currentSection = 'single';
-                        continue;
-                    }
-                    if (/^(installation guide|comments|leave a reply|related posts)$/i.test(firstLine)) {
-                        currentSection = '';
+                        pendingHostLabel = '';
                         continue;
                     }
                 }
 
-                if (tag === 'a' && currentSection) {
-                    const label = (el.innerText || '').trim();
+                if (tag === 'a') {
+                    const rawLabel = (el.innerText || '').trim();
                     const href = (el.getAttribute('href') || '').trim();
+                    const label = (/^download$/i.test(rawLabel) && pendingHostLabel) ? pendingHostLabel : rawLabel;
+
                     if (label) {
                         counter += 1;
-                        const attrName = 'data-gpc-sec-idx';
-                        el.setAttribute(attrName, String(counter));
+                        el.setAttribute('data-gpc-sec-idx', String(counter));
                         out.push({
-                            section: currentSection,
+                            section: currentSection || 'single',
+                            versionLabel: currentVersion,
                             label,
                             href,
                             secIdx: String(counter)
                         });
+                        if (/^download$/i.test(rawLabel)) {
+                            pendingHostLabel = '';
+                        }
                     }
                 }
             }
@@ -445,51 +530,66 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         }"""
     ) or []
 
-    secoes = {"filecrypt": [], "keeplinks": [], "single": []}
+    secoes_base = {"filecrypt": [], "keeplinks": [], "single": []}
+    versoes_itens = {}
+
     for item in blocos:
-        sec = item.get("section")
+        sec = item.get("section") if item.get("section") in secoes_base else "single"
+        ver_lbl = (item.get("versionLabel") or "").strip()
         lbl = (item.get("label") or "").strip()
         href = desembrulhar_url(item.get("href") or "")
         sec_idx = (item.get("secIdx") or "").strip()
         chave_srv = normalizar_chave_srv(lbl)
-        if sec in secoes and chave_srv in MAPA_SERVIDORES and sec_idx:
-            secoes[sec].append((lbl, chave_srv, href, sec_idx))
+
+        if (chave_srv in MAPA_SERVIDORES or url_e_host_valido(href)) and sec_idx:
+            chave_final = chave_srv if chave_srv in MAPA_SERVIDORES else normalizar_chave_srv(urlparse(href).hostname or lbl)
+            if not chave_final:
+                continue
+            tupla = (lbl, chave_final, href, sec_idx)
+            if ver_lbl:
+                versoes_itens.setdefault(ver_lbl, {"filecrypt": [], "keeplinks": [], "single": []})[sec].append(tupla)
+            else:
+                secoes_base[sec].append(tupla)
 
     links_organizados = {}
+    for sec_nome, itens in secoes_base.items():
+        if itens:
+            mapa = _resolver_itens_para_mapa(
+                itens, page, context, paginas_seguras, perfil, forcar_clique=(sec_nome == "single")
+            )
+            if mapa:
+                links_organizados[sec_nome] = mapa
 
-    for sec_nome, itens in secoes.items():
-        if not itens:
-            continue
-        mapa_sec = {}
-        for rotulo, chave_srv, href_ini, sec_idx in itens:
-            loc = page.locator(f"a[data-gpc-sec-idx='{sec_idx}']").first
-            url_capt = ""
-            if loc.count() > 0:
-                url_capt = clicar_e_capturar_url(
-                    loc,
-                    page,
-                    context,
-                    paginas_seguras,
-                    perfil,
-                    forcar_clique=(sec_nome == "single"),
+    versoes_organizadas = {}
+    for ver_rotulo, secs in versoes_itens.items():
+        mapa_ver_secs = {}
+        for sec_nome, itens in secs.items():
+            if itens:
+                mapa = _resolver_itens_para_mapa(
+                    itens, page, context, paginas_seguras, perfil, forcar_clique=(sec_nome == "single")
                 )
-            if not url_capt and url_e_host_valido(href_ini):
-                url_capt = href_ini
-            url_capt = desembrulhar_url(url_capt)
-            if url_capt and url_e_host_valido(url_capt):
-                prev = mapa_sec.get(chave_srv)
-                if prev is None:
-                    mapa_sec[chave_srv] = url_capt
-                elif isinstance(prev, str):
-                    if prev != url_capt:
-                        mapa_sec[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
-                elif isinstance(prev, dict):
-                    if url_capt not in prev.values():
-                        prev[f"parte_{len(prev) + 1}"] = url_capt
-        if mapa_sec:
-            links_organizados[sec_nome] = mapa_sec
+                if mapa:
+                    mapa_ver_secs[sec_nome] = mapa
+        if mapa_ver_secs:
+            v_key = chave_versao_firebase(ver_rotulo)
+            m_v = re.search(r"\b[Vv]?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?\b", ver_rotulo)
+            v_tag = ""
+            if m_v:
+                vt = m_v.group(0).strip()
+                v_tag = vt if vt.lower().startswith("v") else f"v{vt}"
+            versoes_organizadas[v_key] = {
+                "rotulo": ver_rotulo,
+                "versao": v_tag,
+                "tipo": "update" if re.search(r"\b(update|patch|hotfix)\b", ver_rotulo, flags=re.I) else "versao",
+                "links": mapa_ver_secs,
+            }
 
-    return links_organizados
+    # Se links_organizados estiver vazio mas houver versões extraídas, preenche links com a última versão
+    if not links_organizados and versoes_organizadas:
+        ultimo_v = list(versoes_organizadas.values())[-1]
+        links_organizados = {k: dict(v) for k, v in ultimo_v["links"].items()}
+
+    return links_organizados, versoes_organizadas
 
 
 def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=None):
@@ -502,6 +602,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
         "extra": "",
         "tamanho": "",
         "links": {},
+        "versoes": {},
     }
 
     with sync_playwright() as p:
@@ -535,17 +636,27 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             aguardar_bloqueio_se_houver(page, context, paginas_seguras, perfil)
             fechar_abas_extras(context, paginas_seguras, perfil)
 
+            links_org, versoes_org = extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil)
+
             h1_txt = page.locator("h1").first.inner_text() if page.locator("h1").count() > 0 else ""
             aba_txt = page.title() or ""
             corpo = page.inner_text("body") or ""
 
-            nome, versao, extra, tamanho = extrair_metadados(h1_txt, aba_txt, corpo, id_jogo)
-            dados.update({"nome": nome, "versao": versao, "extra": extra, "tamanho": tamanho})
-            dbg(f"[{perfil}] Metadados -> nome='{nome}', versao='{versao}', tamanho='{tamanho}', extra='{extra}'")
+            nome, versao, extra, tamanho = extrair_metadados(h1_txt, aba_txt, corpo, id_jogo, versoes_org)
+            dados.update({
+                "nome": nome,
+                "versao": versao,
+                "extra": extra,
+                "tamanho": tamanho,
+                "links": links_org,
+                "versoes": versoes_org,
+            })
 
-            dados["links"] = extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil)
             total_srvs = sum(len(v) for v in dados["links"].values() if isinstance(v, dict))
-            dbg(f"[{perfil}] Seções extraídas: {list(dados['links'].keys())} | Servidores: {total_srvs}")
+            dbg(
+                f"[{perfil}] Seções extraídas: {list(dados['links'].keys())} | "
+                f"Versões: {list(dados['versoes'].keys())} | Servidores: {total_srvs}"
+            )
 
         except Exception as e:
             print(f"❌ [{perfil}] Erro ao extrair '{url_alvo}': {e}", flush=True)
@@ -562,7 +673,7 @@ def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobil
         for perfil in perfis:
             res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=None)
             ultimo = res
-            if res.get("links"):
+            if res.get("links") or res.get("versoes"):
                 return res
         return ultimo
 
@@ -570,7 +681,7 @@ def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobil
         for perfil in perfis:
             res = extrair_com_perfil(url_alvo, perfil=perfil, headless=headless, proxy_cfg=proxy_cfg)
             ultimo = res
-            if res.get("links"):
+            if res.get("links") or res.get("versoes"):
                 return res
     return ultimo
 
@@ -606,6 +717,26 @@ def _sanitizar_links_organizados(links_obj):
     return resultado
 
 
+def _sanitizar_versoes(versoes_obj):
+    if not isinstance(versoes_obj, dict):
+        return {}
+    limpas = {}
+    for v_key, item in versoes_obj.items():
+        if not isinstance(item, dict):
+            continue
+        links_v = _sanitizar_links_organizados(item.get("links") or {})
+        if not links_v:
+            continue
+        k_limpa = chave_versao_firebase(v_key or item.get("rotulo") or "")
+        limpas[k_limpa] = {
+            "rotulo": (item.get("rotulo") or k_limpa).strip(),
+            "versao": (item.get("versao") or "").strip(),
+            "tipo": (item.get("tipo") or "versao").strip(),
+            "links": links_v,
+        }
+    return limpas
+
+
 def _contar_servidores(links_obj):
     return sum(len(v) for v in (links_obj or {}).values() if isinstance(v, dict))
 
@@ -613,7 +744,9 @@ def _contar_servidores(links_obj):
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
     links_novos = _sanitizar_links_organizados(dados.get("links") or {})
-    if not links_novos:
+    versoes_novas = _sanitizar_versoes(dados.get("versoes") or {})
+
+    if not links_novos and not versoes_novas:
         print(f"⚠️ Nenhum link válido capturado para '{id_jogo}'. Nada gravado no Firebase.", flush=True)
         return False
 
@@ -637,6 +770,14 @@ def salvar_firebase(dados, modo="novo"):
                     mapa_atual[srv] = v_novo
                     mudou_link = True
 
+        versoes_antigas = _sanitizar_versoes(atual.get("versoes") or {})
+        versoes_finais = dict(versoes_antigas)
+        mudou_versoes = False
+        for v_key, v_info in versoes_novas.items():
+            if versoes_finais.get(v_key) != v_info:
+                versoes_finais[v_key] = v_info
+                mudou_versoes = True
+
         versao_nova = dados.get("versao") or atual.get("versao") or ""
         mudou_versao = bool(versao_nova and versao_nova != (atual.get("versao") or ""))
 
@@ -646,13 +787,15 @@ def salvar_firebase(dados, modo="novo"):
         extra_novo = dados.get("extra") or atual.get("extra") or ""
         mudou_extra = bool(extra_novo and extra_novo != (atual.get("extra") or ""))
 
-        if not mudou_link and not mudou_versao and not mudou_tamanho and not mudou_extra and not FORCE_UPDATE:
-            print(f"⏩ '{id_jogo}' sem alteração de links, versão ou peso.", flush=True)
+        if not mudou_link and not mudou_versoes and not mudou_versao and not mudou_tamanho and not mudou_extra and not FORCE_UPDATE:
+            print(f"⏩ '{id_jogo}' sem alteração de links, versões ou peso.", flush=True)
             return True
 
         payload = dict(atual)
         payload.pop("foto", None)
         payload["links"] = links_finais
+        if versoes_finais:
+            payload["versoes"] = versoes_finais
         if versao_nova:
             payload["versao"] = versao_nova
         if tamanho_novo:
@@ -665,12 +808,15 @@ def salvar_firebase(dados, modo="novo"):
         ref.set(payload)
         print(
             f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | "
-            f"Tamanho: {payload.get('tamanho') or '-'} | Extra: {payload.get('extra') or '-'} | "
+            f"Versões: {len(versoes_finais)} | Tamanho: {payload.get('tamanho') or '-'} | "
             f"Servidores: {_contar_servidores(links_finais)}",
             flush=True,
         )
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
         return True
+
+    versoes_antigas = _sanitizar_versoes(atual.get("versoes") or {})
+    versoes_mescladas = {**versoes_antigas, **versoes_novas}
 
     payload = {
         "id": id_jogo,
@@ -682,6 +828,8 @@ def salvar_firebase(dados, modo="novo"):
         "url_origem": dados["url_origem"],
         "fonte": "gamepcfull",
     }
+    if versoes_mescladas:
+        payload["versoes"] = versoes_mescladas
 
     if not FORCE_UPDATE and atual == payload:
         print(f"⏩ '{id_jogo}' já está igual no Firebase.", flush=True)
@@ -690,8 +838,8 @@ def salvar_firebase(dados, modo="novo"):
     ref.set(payload)
     print(
         f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
-        f"Tamanho: {payload['tamanho'] or '-'} | Extra: {payload['extra'] or '-'} | "
-        f"Servidores: {_contar_servidores(payload['links'])}",
+        f"Versões: {len(versoes_mescladas)} | Tamanho: {payload['tamanho'] or '-'} | "
+        f"Extra: {payload['extra'] or '-'} | Servidores: {_contar_servidores(payload['links'])}",
         flush=True,
     )
     print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
