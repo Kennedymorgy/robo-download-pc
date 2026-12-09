@@ -201,13 +201,23 @@ def normalizar_chave_srv(rotulo):
     return limpo
 
 
+def e_cabecalho_nota_ou_aviso(texto):
+    t = re.sub(r"\s+", " ", (texto or "").strip())
+    if not t:
+        return True
+    if re.search(
+        r"\b(notes?|you need to install|following releases|the game is updated|how to install|requirements|admin note)\b",
+        t,
+        flags=re.I,
+    ):
+        return True
+    return False
+
+
 def normalizar_versao_cabecalho(texto_cabecalho):
-    """Extrai versao limpa (ex: 'v1.71-RUNE', 'v1.60-RUNE', 'v1.50') ignorando frases de nota."""
+    if e_cabecalho_nota_ou_aviso(texto_cabecalho):
+        return None
     limpo = re.sub(r"\s+", " ", (texto_cabecalho or "").strip())
-    if not limpo:
-        return ""
-    if re.search(r"\b(notes?|you need to install|following releases|how to install|requirements)\b", limpo, flags=re.I):
-        return ""
 
     m = re.search(
         r"\b(?:update|patch|hotfix|version|v)?\s*(v?\d+\.\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9]+)?)\b",
@@ -215,7 +225,7 @@ def normalizar_versao_cabecalho(texto_cabecalho):
         flags=re.I,
     )
     if not m:
-        return ""
+        return None
 
     raw_ver = m.group(1).strip()
     v_num = raw_ver if raw_ver.lower().startswith("v") else f"v{raw_ver}"
@@ -472,6 +482,8 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
             let pendingHostLabel = '';
             let counter = 0;
 
+            const isNota = (txt) => /\\b(notes?|you need to install|following releases|the game is updated|how to install|requirements|admin note)\\b/i.test(txt);
+
             const all = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,p,div,li,a'));
             for (const el of all) {
                 const tag = el.tagName.toLowerCase();
@@ -487,8 +499,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                         continue;
                     }
 
-                    // Ignora listas de aviso ("You need to install the following releases...")
-                    if (/^(you need to install|following releases|notes?:)/i.test(firstLine)) {
+                    if (isNota(firstLine)) {
                         continue;
                     }
 
@@ -499,7 +510,6 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                         continue;
                     }
 
-                    // Cabecalho real de versao ou update (ex: "NARUTO X BORUTO ... Update v1.70-RUNE")
                     const isHeadingOrBold = ['h1','h2','h3','h4','h5','h6','strong','b'].includes(tag);
                     if (
                         isHeadingOrBold &&
@@ -766,10 +776,12 @@ def _sanitizar_versoes(versoes_obj):
     for v_key, item in versoes_obj.items():
         if not isinstance(item, dict):
             continue
+        rotulo_limpo = (item.get("rotulo") or "").strip()
+        if e_cabecalho_nota_ou_aviso(rotulo_limpo) or e_cabecalho_nota_ou_aviso(v_key):
+            continue
         links_v = _sanitizar_links_organizados(item.get("links") or {})
         if not links_v:
             continue
-        rotulo_limpo = (item.get("rotulo") or "").strip()
         parsed = normalizar_versao_cabecalho(rotulo_limpo or v_key or "")
         if parsed:
             rotulo_final, ver_final, k_limpa = parsed
@@ -777,7 +789,7 @@ def _sanitizar_versoes(versoes_obj):
             k_limpa = re.sub(r"[^a-z0-9]+", "_", (v_key or "").strip().lower()).strip("_")
             rotulo_final = rotulo_limpo or k_limpa
             ver_final = (item.get("versao") or "").strip()
-        if not k_limpa:
+        if not k_limpa or k_limpa.startswith("notes_"):
             continue
         limpas[k_limpa] = {
             "rotulo": rotulo_final,
