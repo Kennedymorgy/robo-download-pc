@@ -194,10 +194,14 @@ def gerar_id_jogo(url_origem):
 def normalizar_chave_srv(rotulo):
     limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (rotulo or "").strip().lower()).strip("_")
     limpo = re.sub(r"^link_", "", limpo)
-    if limpo == "vikingfile":
+    if limpo in ("vikingfile", "viking"):
         return "viking"
-    if limpo == "datanode":
+    if limpo in ("datanode", "datanodes"):
         return "datanodes"
+    if limpo in ("filecrypt_cc", "filecrypt_co", "filecrypt"):
+        return "filecrypt"
+    if limpo in ("www_keeplinks_org", "keeplinks_org", "keeplinks_co", "keeplinks"):
+        return "keeplinks"
     return limpo
 
 
@@ -398,7 +402,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
     page.on("response", _on_resp)
 
     try:
-        for _ in range(3):
+        for _ in range(2):
             try:
                 locator_el.scroll_into_view_if_needed(timeout=4000)
                 box = locator_el.bounding_box()
@@ -414,7 +418,7 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
                 except Exception:
                     pass
 
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(900)
 
             for p_ext in list(context.pages):
                 if p_ext not in paginas_seguras:
@@ -446,19 +450,21 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
 def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, forcar_clique=False):
     mapa_sec = {}
     for rotulo, chave_srv, href_ini, sec_idx in itens:
-        loc = page.locator(f"a[data-gpc-sec-idx='{sec_idx}']").first
-        url_capt = ""
-        if loc.count() > 0:
-            url_capt = clicar_e_capturar_url(
-                loc,
-                page,
-                context,
-                paginas_seguras,
-                perfil,
-                forcar_clique=forcar_clique,
-            )
-        if not url_capt and url_e_host_valido(href_ini):
-            url_capt = href_ini
+        url_capt = desembrulhar_url(href_ini) if url_e_host_valido(href_ini) else ""
+        if not url_capt or forcar_clique:
+            loc = page.locator(f"a[data-gpc-sec-idx='{sec_idx}']").first
+            if loc.count() > 0:
+                capt = clicar_e_capturar_url(
+                    loc,
+                    page,
+                    context,
+                    paginas_seguras,
+                    perfil,
+                    forcar_clique=forcar_clique,
+                )
+                if capt:
+                    url_capt = capt
+
         url_capt = desembrulhar_url(url_capt)
         if url_capt and url_e_host_valido(url_capt):
             prev = mapa_sec.get(chave_srv)
@@ -625,7 +631,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         for sec_nome, itens in v_dados["secs"].items():
             if itens:
                 mapa = _resolver_itens_para_mapa(
-                    itens, page, context, paginas_seguras, perfil, forcar_clique=(sec_nome == "single")
+                    itens, page, context, paginas_seguras, perfil, forcar_clique=False
                 )
                 if mapa:
                     mapa_ver_secs[sec_nome] = mapa
