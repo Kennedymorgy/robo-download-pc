@@ -621,13 +621,11 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         if srv_nome != "servidor_principal":
             try:
                 tab = zpage.locator("button, [role='tab'], a").filter(
-                    has_text=re.compile(rf"^\s*{re.escape(srv_nome)}(\s+\d+)?\s*$", re.I)
+                    has_text=re.compile(rf"\b{re.escape(srv_nome)}\b", re.I)
                 ).first
-                if tab.count() == 0:
-                    tab = zpage.get_by_text(srv_nome, exact=False).first
                 if tab.count() > 0 and tab.is_visible():
                     clicar_com_ate_2_anuncios(tab, zpage, context, paginas_seguras, perfil)
-                    zpage.wait_for_timeout(900)
+                    zpage.wait_for_timeout(1100)
                     confirmar_aviso_zeilink_se_houver(zpage, perfil)
             except Exception:
                 pass
@@ -669,7 +667,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         )
 
         alvos_clique = []
-        for idx in range(min(btns_dl.count(), 18)):
+        for idx in range(min(btns_dl.count(), 20)):
             b = btns_dl.nth(idx)
             try:
                 if b.is_visible():
@@ -679,7 +677,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 continue
 
-        for idx in range(min(btns_icon_copy.count(), 18)):
+        for idx in range(min(btns_icon_copy.count(), 20)):
             b = btns_icon_copy.nth(idx)
             try:
                 if b.is_visible():
