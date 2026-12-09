@@ -486,8 +486,26 @@ def aguardar_cloudflare(page, context, paginas_seguras, perfil, max_segundos=50)
     return False
 
 
+def _encontrar_pagina_zeilink(context, paginas_seguras, page_atual):
+    for p in list(context.pages):
+        try:
+            u = (p.url or "").lower()
+            if "zeilink.net" in u:
+                paginas_seguras.add(p)
+                return p
+        except Exception:
+            continue
+    if "zeilink.net" in (page_atual.url or "").lower():
+        return page_atual
+    return None
+
+
 def clicar_com_ate_2_anuncios(alvo, page, context, paginas_seguras, perfil="desktop"):
-    for _ in range(1, 4):
+    for _ in range(1, 5):
+        achado = _encontrar_pagina_zeilink(context, paginas_seguras, page)
+        if achado:
+            return achado
+
         try:
             alvo.scroll_into_view_if_needed(timeout=5000)
             box = alvo.bounding_box()
@@ -518,15 +536,11 @@ def clicar_com_ate_2_anuncios(alvo, page, context, paginas_seguras, perfil="desk
         except Exception:
             pass
 
-        for p in list(context.pages):
-            if "zeilink.net" in (p.url or "").lower():
-                paginas_seguras.add(p)
-                return p
+        achado_depois = _encontrar_pagina_zeilink(context, paginas_seguras, page)
+        if achado_depois:
+            return achado_depois
 
-        if "zeilink.net" in (page.url or "").lower():
-            return page
-
-    return page
+    return _encontrar_pagina_zeilink(context, paginas_seguras, page) or page
 
 
 def confirmar_aviso_zeilink_se_houver(zpage, perfil="desktop"):
@@ -534,15 +548,41 @@ def confirmar_aviso_zeilink_se_houver(zpage, perfil="desktop"):
         chk = zpage.locator("input[type='checkbox']").first
         if chk.count() > 0 and chk.is_visible() and not chk.is_checked():
             chk.click(timeout=3000)
-            zpage.wait_for_timeout(500)
+            zpage.wait_for_timeout(600)
             dbg(f"[{perfil}] Marcou checkbox de verificação no ZeiLink.")
     except Exception:
         pass
 
 
+def _localizar_opcao_modal_download(page, tipo="direct"):
+    if tipo == "onlinefix":
+        candidatos = [
+            page.locator("div, li, tr, section, article").filter(
+                has_text=re.compile(r"onlinefix\s*download", re.I)
+            ).locator("button, a").filter(has_text=re.compile(r"download|descarregar", re.I)).first,
+            page.get_by_text("OnlineFix Download", exact=False).first,
+        ]
+    else:
+        candidatos = [
+            page.locator("div, li, tr, section, article").filter(
+                has_text=re.compile(r"direct\s*\(\s*zeilink\s*\)|direct\s*download", re.I)
+            ).locator("button, a").filter(has_text=re.compile(r"download|descarregar", re.I)).first,
+            page.get_by_text("Direct (ZeiLink)", exact=False).first,
+            page.get_by_text("Direct Download", exact=False).first,
+        ]
+
+    for loc in candidatos:
+        try:
+            if loc.count() > 0 and loc.is_visible():
+                return loc
+        except Exception:
+            continue
+    return None
+
+
 def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="desktop", prefixo=""):
     confirmar_aviso_zeilink_se_houver(zpage, perfil)
-    zpage.wait_for_timeout(1100)
+    zpage.wait_for_timeout(1200)
 
     resultados = {}
 
@@ -580,7 +620,11 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
 
         if srv_nome != "servidor_principal":
             try:
-                tab = zpage.get_by_text(srv_nome, exact=False).first
+                tab = zpage.locator("button, [role='tab'], a").filter(
+                    has_text=re.compile(rf"^\s*{re.escape(srv_nome)}(\s+\d+)?\s*$", re.I)
+                ).first
+                if tab.count() == 0:
+                    tab = zpage.get_by_text(srv_nome, exact=False).first
                 if tab.count() > 0 and tab.is_visible():
                     clicar_com_ate_2_anuncios(tab, zpage, context, paginas_seguras, perfil)
                     zpage.wait_for_timeout(900)
@@ -625,7 +669,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         )
 
         alvos_clique = []
-        for idx in range(min(btns_dl.count(), 14)):
+        for idx in range(min(btns_dl.count(), 18)):
             b = btns_dl.nth(idx)
             try:
                 if b.is_visible():
@@ -635,7 +679,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 continue
 
-        for idx in range(min(btns_icon_copy.count(), 14)):
+        for idx in range(min(btns_icon_copy.count(), 18)):
             b = btns_icon_copy.nth(idx)
             try:
                 if b.is_visible():
@@ -795,7 +839,7 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
             if btn_dl.count() > 0:
                 dbg(f"[{perfil}] Clicando em Download na página do jogo...")
                 clicar_com_ate_2_anuncios(btn_dl, page, context, paginas_seguras, perfil)
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(900)
 
             corpo_modal = page.inner_text("body") or ""
             if not dados["versao"]:
@@ -809,14 +853,14 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
                 f"tamanho='{dados['tamanho']}', extra='{dados['extra']}'"
             )
 
-            botoes_modal = [
-                ("", page.get_by_text("Direct Download", exact=False).first),
-                ("onlinefix", page.get_by_text("OnlineFix Download", exact=False).first),
+            opcoes_modal = [
+                ("", _localizar_opcao_modal_download(page, "direct")),
+                ("onlinefix", _localizar_opcao_modal_download(page, "onlinefix")),
             ]
 
-            for prefixo, alvo_mod in botoes_modal:
+            for prefixo, alvo_mod in opcoes_modal:
                 try:
-                    if alvo_mod.count() > 0 and alvo_mod.is_visible():
+                    if alvo_mod is not None and alvo_mod.count() > 0 and alvo_mod.is_visible():
                         rotulo = prefixo or "direct"
                         dbg(f"[{perfil}] Clicando em '{rotulo}' no modal...")
                         zpage = clicar_com_ate_2_anuncios(alvo_mod, page, context, paginas_seguras, perfil)
