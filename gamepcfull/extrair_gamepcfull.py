@@ -191,7 +191,7 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-gamepcfull"
 
 
-def normalizar_chave_srv(rotulo):
+def normalizar_chave_srv(rotulo, sec_nome="", url_href=""):
     limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (rotulo or "").strip().lower()).strip("_")
     limpo = re.sub(r"^link_", "", limpo)
     if limpo in ("vikingfile", "viking"):
@@ -202,6 +202,17 @@ def normalizar_chave_srv(rotulo):
         return "filecrypt"
     if limpo in ("www_keeplinks_org", "keeplinks_org", "keeplinks_co", "keeplinks"):
         return "keeplinks"
+    if not limpo and url_href:
+        host = (urlparse(url_href).hostname or "").lower()
+        for chave, doms in MAPA_SERVIDORES.items():
+            if any(d in host for d in doms):
+                return chave
+        if "filecrypt" in host:
+            return "filecrypt"
+        if "keeplinks" in host:
+            return "keeplinks"
+    if not limpo and sec_nome:
+        return sec_nome
     return limpo
 
 
@@ -447,7 +458,33 @@ def clicar_e_capturar_url(locator_el, page, context, paginas_seguras, perfil="de
     return href_direto if url_e_host_valido(href_direto) else ""
 
 
-def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, forcar_clique=False):
+def _adicionar_url_ao_mapa(mapa_sec, chave_srv, url_capt, preservar_multiplos=False):
+    if not chave_srv or not url_capt:
+        return
+    prev = mapa_sec.get(chave_srv)
+    if prev is None:
+        mapa_sec[chave_srv] = url_capt
+        return
+
+    if preservar_multiplos:
+        # Mantem todos os links daquela versao/secao sem perder nenhum
+        if isinstance(prev, str):
+            if prev != url_capt:
+                mapa_sec[chave_srv] = {"link_1": prev, "link_2": url_capt}
+        elif isinstance(prev, dict):
+            if url_capt not in prev.values():
+                prev[f"link_{len(prev) + 1}"] = url_capt
+        return
+
+    if isinstance(prev, str):
+        if prev != url_capt:
+            mapa_sec[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
+    elif isinstance(prev, dict):
+        if url_capt not in prev.values():
+            prev[f"parte_{len(prev) + 1}"] = url_capt
+
+
+def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, forcar_clique=False, preservar_multiplos=False):
     mapa_sec = {}
     for rotulo, chave_srv, href_ini, sec_idx in itens:
         url_capt = desembrulhar_url(href_ini) if url_e_host_valido(href_ini) else ""
@@ -467,15 +504,7 @@ def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, for
 
         url_capt = desembrulhar_url(url_capt)
         if url_capt and url_e_host_valido(url_capt):
-            prev = mapa_sec.get(chave_srv)
-            if prev is None:
-                mapa_sec[chave_srv] = url_capt
-            elif isinstance(prev, str):
-                if prev != url_capt:
-                    mapa_sec[chave_srv] = {"parte_1": prev, "parte_2": url_capt}
-            elif isinstance(prev, dict):
-                if url_capt not in prev.values():
-                    prev[f"parte_{len(prev) + 1}"] = url_capt
+            _adicionar_url_ao_mapa(mapa_sec, chave_srv, url_capt, preservar_multiplos=preservar_multiplos)
     return mapa_sec
 
 
@@ -593,10 +622,9 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         lbl = (item.get("label") or "").strip()
         href = desembrulhar_url(item.get("href") or "")
         sec_idx = (item.get("secIdx") or "").strip()
-        chave_srv = normalizar_chave_srv(lbl)
 
-        if (chave_srv in MAPA_SERVIDORES or url_e_host_valido(href)) and sec_idx:
-            chave_final = chave_srv if chave_srv in MAPA_SERVIDORES else normalizar_chave_srv(urlparse(href).hostname or lbl)
+        if (normalizar_chave_srv(lbl, sec, href) in MAPA_SERVIDORES or url_e_host_valido(href)) and sec_idx:
+            chave_final = normalizar_chave_srv(lbl, sec, href)
             if not chave_final:
                 continue
             tupla = (lbl, chave_final, href, sec_idx)
@@ -620,7 +648,13 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
     for sec_nome, itens in secoes_base.items():
         if itens:
             mapa = _resolver_itens_para_mapa(
-                itens, page, context, paginas_seguras, perfil, forcar_clique=(sec_nome == "single")
+                itens,
+                page,
+                context,
+                paginas_seguras,
+                perfil,
+                forcar_clique=(sec_nome == "single"),
+                preservar_multiplos=False,
             )
             if mapa:
                 links_organizados[sec_nome] = mapa
@@ -631,7 +665,13 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         for sec_nome, itens in v_dados["secs"].items():
             if itens:
                 mapa = _resolver_itens_para_mapa(
-                    itens, page, context, paginas_seguras, perfil, forcar_clique=False
+                    itens,
+                    page,
+                    context,
+                    paginas_seguras,
+                    perfil,
+                    forcar_clique=False,
+                    preservar_multiplos=True,
                 )
                 if mapa:
                     mapa_ver_secs[sec_nome] = mapa
@@ -753,7 +793,7 @@ def _sanitizar_links_organizados(links_obj):
             continue
         mapa_limpo = {}
         for srv, val in mapa.items():
-            chave_srv = normalizar_chave_srv(srv)
+            chave_srv = normalizar_chave_srv(srv, sec)
             if not chave_srv:
                 continue
             if isinstance(val, str):
