@@ -583,35 +583,38 @@ def _localizar_opcao_modal_download(page, tipo="direct"):
 def _ativar_aba_servidor_zeilink(zpage, srv_nome, context, paginas_seguras, perfil):
     for tentativa in range(3):
         try:
-            tabs = zpage.locator("button, [role='tab'], a")
-            for idx in range(tabs.count()):
+            tabs = zpage.locator("button, [role='tab'], a, div")
+            for idx in range(min(tabs.count(), 80)):
                 el = tabs.nth(idx)
                 try:
                     if not el.is_visible():
                         continue
-                    txt = re.sub(r"\s+", " ", (el.inner_text(timeout=600) or "")).strip()
+                    txt = re.sub(r"\s+", " ", (el.inner_text(timeout=500) or "")).strip()
                     txt_base = re.sub(r"\s+\d+$", "", txt).strip()
-                    if txt_base.lower() == srv_nome.lower():
+                    if txt_base.lower() == srv_nome.lower() and len(txt) <= 30:
                         el.scroll_into_view_if_needed(timeout=3000)
+                        box = el.bounding_box()
+                        if box:
+                            zpage.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
                         try:
-                            el.click(timeout=3000)
-                        except Exception:
-                            el.evaluate("el => el.click()")
-                        zpage.wait_for_timeout(700)
-                        fechar_abas_anuncio(context, paginas_seguras, perfil)
-                        confirmar_aviso_zeilink_se_houver(zpage, perfil)
-                        # Garante ativacao via evento de clique caso anuncio tenha interceptado
-                        try:
-                            el.evaluate("el => el.click()")
+                            el.evaluate(
+                                """node => {
+                                    node.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));
+                                    node.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+                                    node.click();
+                                }"""
+                            )
                         except Exception:
                             pass
-                        zpage.wait_for_timeout(500)
+                        zpage.wait_for_timeout(850)
+                        fechar_abas_anuncio(context, paginas_seguras, perfil)
+                        confirmar_aviso_zeilink_se_houver(zpage, perfil)
                         return True
                 except Exception:
                     continue
         except Exception:
             pass
-        zpage.wait_for_timeout(400 * (tentativa + 1))
+        zpage.wait_for_timeout(450 * (tentativa + 1))
     return False
 
 
@@ -655,16 +658,16 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
 
     resultados = {}
 
-    abas_loc = zpage.locator("button, [role='tab'], a")
+    abas_loc = zpage.locator("button, [role='tab'], a, div")
     nomes_servidores = []
-    for i in range(abas_loc.count()):
+    for i in range(min(abas_loc.count(), 80)):
         el = abas_loc.nth(i)
         try:
             if not el.is_visible():
                 continue
-            txt = re.sub(r"\s+", " ", (el.inner_text(timeout=700) or "")).strip()
+            txt = re.sub(r"\s+", " ", (el.inner_text(timeout=600) or "")).strip()
             txt_base = re.sub(r"\s+\d+$", "", txt).strip()
-            if txt_base and len(txt_base) <= 25 and txt_base.lower() not in (
+            if txt_base and len(txt_base) <= 25 and len(txt) <= 30 and txt_base.lower() not in (
                 "pt",
                 "en",
                 "copiar todos os links",
