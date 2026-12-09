@@ -68,8 +68,8 @@ MAPA_DOMINIOS_SERVIDOR = {
     "filesyard": ("filesyard.com", "filesyard"),
     "vikingfile": ("vikingfile.com", "vikingfile", "viking"),
     "fileditch": ("fileditch.com", "fileditch"),
-    "datanodes": ("datanodes.to", "datanode", "datanodes"),
-    "datanode": ("datanodes.to", "datanode", "datanodes"),
+    "datanodes": ("datanodes.to", "datanodes.com", "datanode", "datanodes"),
+    "datanode": ("datanodes.to", "datanodes.com", "datanode", "datanodes"),
     "gofile": ("gofile.io", "gofile"),
     "akira": ("akirabox.com", "akirabox", "akira"),
     "pixeldrain": ("pixeldrain.com", "pixeldrain"),
@@ -581,10 +581,10 @@ def _localizar_opcao_modal_download(page, tipo="direct"):
 
 
 def _ativar_aba_servidor_zeilink(zpage, srv_nome, context, paginas_seguras, perfil):
-    for tentativa in range(3):
+    for tentativa in range(4):
         try:
-            tabs = zpage.locator("button, [role='tab'], a, div")
-            for idx in range(min(tabs.count(), 80)):
+            tabs = zpage.locator("button, [role='tab'], a, div, span")
+            for idx in range(min(tabs.count(), 120)):
                 el = tabs.nth(idx)
                 try:
                     if not el.is_visible():
@@ -599,14 +599,15 @@ def _ativar_aba_servidor_zeilink(zpage, srv_nome, context, paginas_seguras, perf
                         try:
                             el.evaluate(
                                 """node => {
-                                    node.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));
-                                    node.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
-                                    node.click();
+                                    const target = node.closest('button, [role="tab"], a') || node;
+                                    target.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));
+                                    target.dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+                                    target.click();
                                 }"""
                             )
                         except Exception:
                             pass
-                        zpage.wait_for_timeout(850)
+                        zpage.wait_for_timeout(950)
                         fechar_abas_anuncio(context, paginas_seguras, perfil)
                         confirmar_aviso_zeilink_se_houver(zpage, perfil)
                         return True
@@ -660,7 +661,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
 
     abas_loc = zpage.locator("button, [role='tab'], a, div")
     nomes_servidores = []
-    for i in range(min(abas_loc.count(), 80)):
+    for i in range(min(abas_loc.count(), 120)):
         el = abas_loc.nth(i)
         try:
             if not el.is_visible():
@@ -705,7 +706,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         )
 
         alvos_clique = []
-        for idx in range(min(btns_dl.count(), 24)):
+        for idx in range(min(btns_dl.count(), 28)):
             b = btns_dl.nth(idx)
             try:
                 if b.is_visible():
@@ -715,7 +716,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 continue
 
-        for idx in range(min(btns_icon_copy.count(), 24)):
+        for idx in range(min(btns_icon_copy.count(), 28)):
             b = btns_icon_copy.nth(idx)
             try:
                 if b.is_visible():
@@ -762,6 +763,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
 
                 try:
                     clicar_com_ate_2_anuncios(btn, zpage, context, paginas_seguras, perfil)
+                    zpage.wait_for_timeout(450)
                     try:
                         copiados_js = zpage.evaluate("() => window.__REXA_COPIED__ || []") or []
                         for c_u in copiados_js:
@@ -790,6 +792,10 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
                         pass
             except Exception:
                 continue
+
+        for u_dom_pos in _coletar_urls_do_dom_zeilink(zpage, chave_srv):
+            if u_dom_pos not in urls_srv:
+                urls_srv.append(u_dom_pos)
 
         formatado = formatar_partes_servidor(urls_srv)
         if formatado:
