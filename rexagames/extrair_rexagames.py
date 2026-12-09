@@ -580,6 +580,75 @@ def _localizar_opcao_modal_download(page, tipo="direct"):
     return None
 
 
+def _ativar_aba_servidor_zeilink(zpage, srv_nome, context, paginas_seguras, perfil):
+    for tentativa in range(3):
+        try:
+            tabs = zpage.locator("button, [role='tab'], a")
+            for idx in range(tabs.count()):
+                el = tabs.nth(idx)
+                try:
+                    if not el.is_visible():
+                        continue
+                    txt = re.sub(r"\s+", " ", (el.inner_text(timeout=600) or "")).strip()
+                    txt_base = re.sub(r"\s+\d+$", "", txt).strip()
+                    if txt_base.lower() == srv_nome.lower():
+                        el.scroll_into_view_if_needed(timeout=3000)
+                        try:
+                            el.click(timeout=3000)
+                        except Exception:
+                            el.evaluate("el => el.click()")
+                        zpage.wait_for_timeout(700)
+                        fechar_abas_anuncio(context, paginas_seguras, perfil)
+                        confirmar_aviso_zeilink_se_houver(zpage, perfil)
+                        # Garante ativacao via evento de clique caso anuncio tenha interceptado
+                        try:
+                            el.evaluate("el => el.click()")
+                        except Exception:
+                            pass
+                        zpage.wait_for_timeout(500)
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        zpage.wait_for_timeout(400 * (tentativa + 1))
+    return False
+
+
+def _coletar_urls_do_dom_zeilink(zpage, chave_srv):
+    encontradas = []
+    try:
+        html = zpage.content() or ""
+        for m_url in re.findall(r"https?://[^\s\"'<>\\]+", html):
+            limpo = m_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
+            if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in encontradas:
+                encontradas.append(limpo)
+    except Exception:
+        pass
+
+    try:
+        attrs_all = zpage.evaluate(
+            """() => {
+                const out = [];
+                for (const el of document.querySelectorAll('*')) {
+                    for (const a of el.attributes || []) {
+                        if (a.value && a.value.includes('http')) out.push(a.value);
+                    }
+                }
+                return out;
+            }"""
+        ) or []
+        for av in attrs_all:
+            for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
+                limpo = sub.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
+                if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in encontradas:
+                    encontradas.append(limpo)
+    except Exception:
+        pass
+
+    return encontradas
+
+
 def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="desktop", prefixo=""):
     confirmar_aviso_zeilink_se_houver(zpage, perfil)
     zpage.wait_for_timeout(1200)
@@ -619,45 +688,11 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         urls_srv = []
 
         if srv_nome != "servidor_principal":
-            try:
-                tab = zpage.locator("button, [role='tab'], a").filter(
-                    has_text=re.compile(rf"\b{re.escape(srv_nome)}\b", re.I)
-                ).first
-                if tab.count() > 0 and tab.is_visible():
-                    clicar_com_ate_2_anuncios(tab, zpage, context, paginas_seguras, perfil)
-                    zpage.wait_for_timeout(1100)
-                    confirmar_aviso_zeilink_se_houver(zpage, perfil)
-            except Exception:
-                pass
+            _ativar_aba_servidor_zeilink(zpage, srv_nome, context, paginas_seguras, perfil)
 
-        try:
-            html = zpage.content() or ""
-            for m_url in re.findall(r"https?://[^\s\"'<>\\]+", html):
-                limpo = m_url.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
-                if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in urls_srv:
-                    urls_srv.append(limpo)
-        except Exception:
-            pass
-
-        try:
-            attrs_all = zpage.evaluate(
-                """() => {
-                    const out = [];
-                    for (const el of document.querySelectorAll('*')) {
-                        for (const a of el.attributes || []) {
-                            if (a.value && a.value.includes('http')) out.push(a.value);
-                        }
-                    }
-                    return out;
-                }"""
-            ) or []
-            for av in attrs_all:
-                for sub in re.findall(r"https?://[^\s\"'<>\\]+", str(av)):
-                    limpo = sub.replace("&amp;", "&").rstrip('"\'\\),;>').strip()
-                    if url_pertence_ao_servidor(limpo, chave_srv) and limpo not in urls_srv:
-                        urls_srv.append(limpo)
-        except Exception:
-            pass
+        for u_dom in _coletar_urls_do_dom_zeilink(zpage, chave_srv):
+            if u_dom not in urls_srv:
+                urls_srv.append(u_dom)
 
         btns_dl = zpage.locator("button, a").filter(
             has_text=re.compile(r"descarregar|download|copy|copiar", re.I)
@@ -667,7 +702,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
         )
 
         alvos_clique = []
-        for idx in range(min(btns_dl.count(), 20)):
+        for idx in range(min(btns_dl.count(), 24)):
             b = btns_dl.nth(idx)
             try:
                 if b.is_visible():
@@ -677,7 +712,7 @@ def extrair_links_finais_no_zeilink(zpage, context, paginas_seguras, perfil="des
             except Exception:
                 continue
 
-        for idx in range(min(btns_icon_copy.count(), 20)):
+        for idx in range(min(btns_icon_copy.count(), 24)):
             b = btns_icon_copy.nth(idx)
             try:
                 if b.is_visible():
