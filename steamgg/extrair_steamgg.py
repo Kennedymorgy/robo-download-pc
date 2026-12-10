@@ -259,27 +259,10 @@ def extrair_versao(texto):
 
 
 def extrair_peso_real(texto):
-    """Prioriza Storage/Disk Space/Size para pegar o peso real do jogo, evitando VRAM/RAM/requisitos."""
-    patterns = [
-        r"(?:storage|disk\s*space|available\s*space|install\s*size|download\s*size|repack\s*size|size)\s*[:\-–—]?\s*([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))",
-        r"\b([0-9]+(?:[.,][0-9]+)?\s*(?:GB|MB|TB))\s*(?:available\s*space|storage|disk\s*space)?",
-    ]
-    for pat in patterns:
-        m = re.search(pat, texto or "", flags=re.IGNORECASE)
-        if m:
-            val = re.sub(r"\s+", " ", m.group(1)).replace(",", ".").strip()
-            return val
     return ""
 
 
 def extrair_extra(texto):
-    """Extrai informação extra relevante (ex.: Courtesy / Build / Repack)."""
-    for linha in (texto or "").splitlines():
-        l = re.sub(r"\s+", " ", linha).strip()
-        if not l:
-            continue
-        if re.search(r"\b(?:courtesy\s*of|repack\s*by|cracked\s*by|build)\b", l, flags=re.IGNORECASE):
-            return l[:140]
     return ""
 
 
@@ -746,8 +729,8 @@ def extrair_com_perfil(url_alvo, perfil="desktop", headless=False, proxy_cfg=Non
 
             corpo = page.inner_text("body") or ""
             dados["versao"] = extrair_versao(titulo + "\n" + corpo)
-            dados["tamanho"] = extrair_peso_real(corpo)
-            dados["extra"] = extrair_extra(corpo)
+            dados["tamanho"] = ""
+            dados["extra"] = ""
 
             dbg(
                 f"[{perfil}] Metadados -> nome='{dados['nome']}', versao='{dados['versao']}', "
@@ -850,16 +833,8 @@ def salvar_firebase(dados, modo="novo"):
         versao_antiga = atual.get("versao") or ""
         mudou_versao = bool(versao_nova and versao_nova != versao_antiga)
 
-        tamanho_novo = dados.get("tamanho") or atual.get("tamanho") or ""
-        tamanho_antigo = atual.get("tamanho") or ""
-        mudou_tamanho = bool(tamanho_novo and tamanho_novo != tamanho_antigo)
-
-        extra_novo = dados.get("extra") or atual.get("extra") or ""
-        extra_antigo = atual.get("extra") or ""
-        mudou_extra = bool(extra_novo and extra_novo != extra_antigo)
-
-        if not mudou_link and not mudou_versao and not mudou_tamanho and not mudou_extra and not FORCE_UPDATE:
-            print(f"⏩ '{id_jogo}' sem alteração de links, versão ou peso. Links mantidos.", flush=True)
+        if not mudou_link and not mudou_versao and not FORCE_UPDATE:
+            print(f"⏩ '{id_jogo}' sem alteração de links ou versão. Links mantidos.", flush=True)
             return True
 
         payload = dict(atual)
@@ -867,17 +842,15 @@ def salvar_firebase(dados, modo="novo"):
         payload["links"] = links_finais
         if versao_nova:
             payload["versao"] = versao_nova
-        if tamanho_novo:
-            payload["tamanho"] = tamanho_novo
-        if extra_novo:
-            payload["extra"] = extra_novo
+        payload["extra"] = ""
+        payload["tamanho"] = ""
         payload["url_origem"] = dados.get("url_origem") or atual.get("url_origem") or ""
         payload["fonte"] = "steamgg"
 
         ref.set(payload)
         print(
             f"♻️ '{id_jogo}' RENOVADO no Firebase | Versão: {payload.get('versao') or '-'} | "
-            f"Tamanho: {payload.get('tamanho') or '-'} | Opções: {len(links_finais)}",
+            f"Opções: {len(links_finais)}",
             flush=True,
         )
         print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
@@ -887,8 +860,8 @@ def salvar_firebase(dados, modo="novo"):
         "id": id_jogo,
         "nome": dados.get("nome") or atual.get("nome") or id_jogo,
         "versao": dados.get("versao") or atual.get("versao") or "",
-        "extra": dados.get("extra") or atual.get("extra") or "",
-        "tamanho": dados.get("tamanho") or atual.get("tamanho") or "",
+        "extra": "",
+        "tamanho": "",
         "links": links_novos,
         "url_origem": dados["url_origem"],
         "fonte": "steamgg",
@@ -901,7 +874,7 @@ def salvar_firebase(dados, modo="novo"):
     ref.set(payload)
     print(
         f"✅ Firebase PC atualizado -> ID: {id_jogo} | Versão: {payload['versao'] or '-'} | "
-        f"Tamanho: {payload['tamanho'] or '-'} | Opções: {len(payload['links'])}",
+        f"Opções: {len(payload['links'])}",
         flush=True,
     )
     print("🔗 Links:", json.dumps(payload["links"], indent=2, ensure_ascii=False), flush=True)
