@@ -191,7 +191,19 @@ def gerar_id_jogo(url_origem):
     return slug or "jogo-gamepcfull"
 
 
-def normalizar_chave_srv(rotulo, sec_nome="", url_href=""):
+def normalizar_chave_srv(rotulo, sec_nome="", url_href="", modo_update=False):
+    url_limpa = desembrulhar_url(url_href)
+    host = (urlparse(url_limpa).hostname or "").lower() if url_limpa else ""
+
+    if modo_update:
+        if "filecrypt" in host or sec_nome == "filecrypt":
+            return "filecrypt"
+        if "keeplinks" in host or sec_nome == "keeplinks":
+            return "keeplinks"
+        for chave, doms in MAPA_SERVIDORES.items():
+            if any(d in host for d in doms):
+                return "viking" if chave == "vikingfile" else "datanodes" if chave == "datanode" else chave
+
     limpo = re.sub(r"[^a-zA-Z0-9]+", "_", (rotulo or "").strip().lower()).strip("_")
     limpo = re.sub(r"^link_", "", limpo)
     if limpo in ("vikingfile", "viking"):
@@ -202,8 +214,13 @@ def normalizar_chave_srv(rotulo, sec_nome="", url_href=""):
         return "filecrypt"
     if limpo in ("www_keeplinks_org", "keeplinks_org", "keeplinks_co", "keeplinks"):
         return "keeplinks"
-    if not limpo and url_href:
-        host = (urlparse(url_href).hostname or "").lower()
+    if modo_update and len(limpo) > 25:
+        if "filecrypt" in (rotulo or "").lower():
+            return "filecrypt"
+        if "keeplinks" in (rotulo or "").lower():
+            return "keeplinks"
+        return sec_nome or "update_link"
+    if not limpo and url_limpa:
         for chave, doms in MAPA_SERVIDORES.items():
             if any(d in host for d in doms):
                 return chave
@@ -467,13 +484,15 @@ def _adicionar_url_ao_mapa(mapa_sec, chave_srv, url_capt, preservar_multiplos=Fa
         return
 
     if preservar_multiplos:
-        # Mantem todos os links daquela versao/secao sem perder nenhum
-        if isinstance(prev, str):
-            if prev != url_capt:
-                mapa_sec[chave_srv] = {"link_1": prev, "link_2": url_capt}
-        elif isinstance(prev, dict):
-            if url_capt not in prev.values():
-                prev[f"link_{len(prev) + 1}"] = url_capt
+        # Mantem cada link solo sem juntar num unico campo: se repetir chave, numera chave_2, chave_3...
+        if isinstance(prev, str) and prev == url_capt:
+            return
+        idx = 2
+        while f"{chave_srv}_{idx}" in mapa_sec:
+            if mapa_sec[f"{chave_srv}_{idx}"] == url_capt:
+                return
+            idx += 1
+        mapa_sec[f"{chave_srv}_{idx}"] = url_capt
         return
 
     if isinstance(prev, str):
@@ -503,8 +522,9 @@ def _resolver_itens_para_mapa(itens, page, context, paginas_seguras, perfil, for
                     url_capt = capt
 
         url_capt = desembrulhar_url(url_capt)
-        if url_capt and url_e_host_valido(url_capt):
-            _adicionar_url_ao_mapa(mapa_sec, chave_srv, url_capt, preservar_multiplos=preservar_multiplos)
+        chave_efetiva = normalizar_chave_srv(rotulo, "", url_capt, modo_update=preservar_multiplos) or chave_srv
+        if url_capt and url_e_host_valido(url_capt) and chave_efetiva:
+            _adicionar_url_ao_mapa(mapa_sec, chave_efetiva, url_capt, preservar_multiplos=preservar_multiplos)
     return mapa_sec
 
 
@@ -623,13 +643,15 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
         href = desembrulhar_url(item.get("href") or "")
         sec_idx = (item.get("secIdx") or "").strip()
 
-        if (normalizar_chave_srv(lbl, sec, href) in MAPA_SERVIDORES or url_e_host_valido(href)) and sec_idx:
-            chave_final = normalizar_chave_srv(lbl, sec, href)
+        parsed_ver = normalizar_versao_cabecalho(ver_raw) if ver_raw else None
+        eh_update = bool(parsed_ver and re.search(r"\b(update|patch|hotfix)\b", ver_raw, flags=re.I))
+
+        if (normalizar_chave_srv(lbl, sec, href, modo_update=eh_update) in MAPA_SERVIDORES or url_e_host_valido(href)) and sec_idx:
+            chave_final = normalizar_chave_srv(lbl, sec, href, modo_update=eh_update)
             if not chave_final:
                 continue
             tupla = (lbl, chave_final, href, sec_idx)
 
-            parsed_ver = normalizar_versao_cabecalho(ver_raw) if ver_raw else None
             if parsed_ver:
                 rotulo_v, v_num, v_key = parsed_ver
                 versoes_itens.setdefault(
@@ -637,7 +659,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     {
                         "rotulo": rotulo_v,
                         "versao": v_num,
-                        "tipo": "update" if re.search(r"\b(update|patch|hotfix)\b", ver_raw, flags=re.I) else "versao",
+                        "tipo": "update" if eh_update else "versao",
                         "secs": {"filecrypt": [], "keeplinks": [], "single": []},
                     },
                 )["secs"][sec].append(tupla)
@@ -661,6 +683,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
 
     versoes_organizadas = {}
     for v_key, v_dados in versoes_itens.items():
+        eh_tipo_update = v_dados.get("tipo") == "update"
         mapa_ver_secs = {}
         for sec_nome, itens in v_dados["secs"].items():
             if itens:
@@ -671,7 +694,7 @@ def extrair_secoes_gamepcfull(page, context, paginas_seguras, perfil="desktop"):
                     paginas_seguras,
                     perfil,
                     forcar_clique=False,
-                    preservar_multiplos=True,
+                    preservar_multiplos=eh_tipo_update,
                 )
                 if mapa:
                     mapa_ver_secs[sec_nome] = mapa
@@ -784,7 +807,7 @@ def extrair_dados_gamepcfull(url_alvo, headless=False, perfis=("desktop", "mobil
     return ultimo
 
 
-def _sanitizar_links_organizados(links_obj):
+def _sanitizar_links_organizados(links_obj, modo_update=False):
     if not isinstance(links_obj, dict):
         return {}
     resultado = {}
@@ -793,14 +816,17 @@ def _sanitizar_links_organizados(links_obj):
             continue
         mapa_limpo = {}
         for srv, val in mapa.items():
-            chave_srv = normalizar_chave_srv(srv, sec)
-            if not chave_srv:
-                continue
             if isinstance(val, str):
                 u_limpa = desembrulhar_url(val)
+                chave_srv = normalizar_chave_srv(srv, sec, u_limpa, modo_update=modo_update)
+                if not chave_srv:
+                    continue
                 if url_e_host_valido(u_limpa):
-                    mapa_limpo[chave_srv] = u_limpa
+                    _adicionar_url_ao_mapa(mapa_limpo, chave_srv, u_limpa, preservar_multiplos=modo_update)
             elif isinstance(val, dict):
+                chave_srv = normalizar_chave_srv(srv, sec, "", modo_update=modo_update)
+                if not chave_srv:
+                    continue
                 partes_ok = {}
                 idx = 1
                 for _, sub_u in val.items():
@@ -825,7 +851,9 @@ def _sanitizar_versoes(versoes_obj):
         rotulo_limpo = (item.get("rotulo") or "").strip()
         if e_cabecalho_nota_ou_aviso(rotulo_limpo) or e_cabecalho_nota_ou_aviso(v_key):
             continue
-        links_v = _sanitizar_links_organizados(item.get("links") or {})
+        tipo_v = (item.get("tipo") or "versao").strip()
+        eh_upd = tipo_v == "update"
+        links_v = _sanitizar_links_organizados(item.get("links") or {}, modo_update=eh_upd)
         if not links_v:
             continue
         parsed = normalizar_versao_cabecalho(rotulo_limpo or v_key or "")
@@ -840,7 +868,7 @@ def _sanitizar_versoes(versoes_obj):
         limpas[k_limpa] = {
             "rotulo": rotulo_final,
             "versao": ver_final,
-            "tipo": (item.get("tipo") or "versao").strip(),
+            "tipo": tipo_v,
             "links": links_v,
         }
     return limpas
@@ -852,7 +880,7 @@ def _contar_servidores(links_obj):
 
 def salvar_firebase(dados, modo="novo"):
     id_jogo = dados["id"]
-    links_novos = _sanitizar_links_organizados(dados.get("links") or {})
+    links_novos = _sanitizar_links_organizados(dados.get("links") or {}, modo_update=False)
     versoes_novas = _sanitizar_versoes(dados.get("versoes") or {})
 
     if not links_novos and not versoes_novas:
@@ -869,7 +897,7 @@ def salvar_firebase(dados, modo="novo"):
             print(f"⏩ '{id_jogo}' não cadastrado ainda (modo atualizar ignora novos).", flush=True)
             return True
 
-        links_antigos = _sanitizar_links_organizados(atual.get("links") or {})
+        links_antigos = _sanitizar_links_organizados(atual.get("links") or {}, modo_update=False)
         links_finais = {k: dict(v) for k, v in links_antigos.items() if isinstance(v, dict)}
         mudou_link = False
         for sec, mapa_novo in links_novos.items():
